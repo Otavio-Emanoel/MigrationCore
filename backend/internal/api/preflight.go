@@ -107,6 +107,14 @@ func checkTFLocal(ctx context.Context, cfg *config.Config, redactor *security.Re
 	}
 
 	if _, err := exec.LookPath("tflocal"); err != nil {
+		if _, dockerErr := exec.LookPath("docker"); dockerErr == nil {
+			return PreflightCheck{
+				Name:    "tflocal",
+				OK:      true,
+				Version: "docker-fallback",
+				Detail:  "Using containerized hashicorp/terraform:1.9 fallback via Docker (install tflocal/terraform for native execution)",
+			}
+		}
 		return PreflightCheck{
 			Name:   "tflocal",
 			OK:     false,
@@ -115,6 +123,14 @@ func checkTFLocal(ctx context.Context, cfg *config.Config, redactor *security.Re
 	}
 	tfPath, err := exec.LookPath("terraform")
 	if err != nil {
+		if _, dockerErr := exec.LookPath("docker"); dockerErr == nil {
+			return PreflightCheck{
+				Name:    "tflocal",
+				OK:      true,
+				Version: "docker-fallback",
+				Detail:  "Using containerized hashicorp/terraform:1.9 fallback via Docker (terraform binary missing in PATH)",
+			}
+		}
 		return PreflightCheck{
 			Name:   "tflocal",
 			OK:     false,

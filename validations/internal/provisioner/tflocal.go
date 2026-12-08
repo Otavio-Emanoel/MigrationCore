@@ -16,6 +16,8 @@ import (
 	"github.com/migrationcore/migrationcore/shared/ipc"
 )
 
+const dockerTerraformImage = "hashicorp/terraform:1.9"
+
 // InfraError indicates a Docker, LocalStack, or Terraform/tflocal provisioning failure.
 type InfraError struct {
 	Stage   string
@@ -42,6 +44,22 @@ type TerraformResult struct {
 	MappedEnvVars  map[string]string
 }
 
+type terraformMode int
+
+const (
+	tfModeTFLocal terraformMode = iota
+	tfModeTerraform
+	tfModeDocker
+)
+
+type terraformRunner struct {
+	mode          terraformMode
+	bin           string
+	dockerNetwork string
+	pluginCache   string
+	selinux       bool
+}
+
 // ApplyTerraform copies tfCfg.Dir into an isolated temporary workspace, provisions resources against
 // LocalStack at localstackHostEndpoint using tflocal (or terraform with generated LocalStack overrides),
 // and maps configured Terraform outputs into target container environment variables.
@@ -54,6 +72,21 @@ func ApplyTerraform(
 	region string,
 	emitter *ipc.Emitter,
 ) (*TerraformResult, error) {
+	return ApplyTerraformWithNetwork(ctx, tfCfg, baseDir, localstackHostEndpoint, localstackDockerAlias, "", region, emitter)
+}
+
+// ApplyTerraformWithNetwork behaves like ApplyTerraform and attaches Dockerized Terraform runs
+// to dockerNetworkName when host tflocal/terraform binaries are not installed.
+func ApplyTerraformWithNetwork(
+	ctx context.Context,
+	tfCfg config.TerraformConfig,
+	baseDir string,
+	localstackHostEndpoint string,
+	localstackDockerAlias string,
+	dockerNetworkName string,
+	region string,
+	emitter *ipc.Emitter,
+) (*TerraformResult, error) {
 	if !tfCfg.Enabled {
 		return &TerraformResult{
 			Applied:       false,
@@ -62,11 +95,11 @@ func ApplyTerraform(
 		}, nil
 	}
 
-	tfBin, isTFLocal, err := resolveTerraformBinary()
+	runner, err := resolveTerraformRunner(dockerNetworkName)
 	if err != nil {
 		return nil, &InfraError{
 			Stage:   "tflocal_lookup",
-			Message: "neither tflocal nor terraform binary found in PATH",
+			Message: "neither tflocal, terraform, nor docker binary found in PATH",
 			Cause:   err,
 		}
 	}
@@ -89,29 +122,35 @@ func ApplyTerraform(
 	if err != nil {
 		return nil, &InfraError{Stage: "tflocal_tmpdir", Message: "create temp dir", Cause: err}
 	}
+	_ = os.Chmod(workDir, 0o777)
 	defer func() { _ = os.RemoveAll(workDir) }()
 
 	if err := copyDirContents(srcDir, workDir); err != nil {
 		return nil, &InfraError{Stage: "tflocal_copy", Message: "copy terraform files", Cause: err}
 	}
 
-	if !isTFLocal {
-		override := generateLocalStackOverrideTF(localstackHostEndpoint, region)
-		if err := os.WriteFile(filepath.Join(workDir, "_mc_localstack_override.tf"), []byte(override), 0o600); err != nil {
+	effectiveTFEndpoint := localstackHostEndpoint
+	if runner.mode == tfModeDocker && dockerNetworkName != "" && localstackDockerAlias != "" {
+		effectiveTFEndpoint = "http://" + localstackDockerAlias + ":4566"
+	}
+
+	if runner.mode != tfModeTFLocal {
+		override := generateLocalStackOverrideTF(effectiveTFEndpoint, region)
+		if err := os.WriteFile(filepath.Join(workDir, "_mc_localstack_override.tf"), []byte(override), 0o644); err != nil {
 			return nil, &InfraError{Stage: "tflocal_override", Message: "write localstack override", Cause: err}
 		}
 	}
 
-	env := buildLocalStackTerraformEnv(localstackHostEndpoint, region)
+	env := buildLocalStackTerraformEnv(effectiveTFEndpoint, region)
 
 	if emitter != nil {
 		_ = emitter.EmitProgress("tflocal_apply", "Initializing and applying Terraform manifests against LocalStack", 40)
 	}
 
-	if _, err := runTFCommand(ctx, tfBin, workDir, env, 90*time.Second, "init", "-input=false", "-no-color"); err != nil {
+	if _, err := runner.exec(ctx, workDir, env, 180*time.Second, "init", "-input=false", "-no-color"); err != nil {
 		return nil, &InfraError{Stage: "tflocal_init", Message: "terraform init failed", Cause: err}
 	}
-	if _, err := runTFCommand(ctx, tfBin, workDir, env, 45*time.Second, "validate", "-no-color"); err != nil {
+	if _, err := runner.exec(ctx, workDir, env, 45*time.Second, "validate", "-no-color"); err != nil {
 		return nil, &InfraError{Stage: "tflocal_validate", Message: "terraform validate failed", Cause: err}
 	}
 
@@ -119,11 +158,11 @@ func ApplyTerraform(
 	for _, vf := range tfCfg.VarFiles {
 		applyArgs = append(applyArgs, "-var-file="+vf)
 	}
-	if _, err := runTFCommand(ctx, tfBin, workDir, env, 180*time.Second, applyArgs...); err != nil {
+	if _, err := runner.exec(ctx, workDir, env, 180*time.Second, applyArgs...); err != nil {
 		return nil, &InfraError{Stage: "tflocal_apply", Message: "terraform apply failed", Cause: err}
 	}
 
-	outRaw, err := runTFCommand(ctx, tfBin, workDir, env, 30*time.Second, "output", "-json")
+	outRaw, err := runner.exec(ctx, workDir, env, 30*time.Second, "output", "-json")
 	if err != nil {
 		return nil, &InfraError{Stage: "tflocal_output", Message: "terraform output failed", Cause: err}
 	}
@@ -138,7 +177,7 @@ func ApplyTerraform(
 	mappedEnv := make(map[string]string, len(tfCfg.EnvOutputMapping))
 	for outKey, envVar := range tfCfg.EnvOutputMapping {
 		if val, ok := outputs[outKey]; ok {
-			// Rewrite host loopback endpoint in URL outputs (e.g., SQS queue URL) to Docker network alias for target-app.
+			// Rewrite host loopback endpoint in URL outputs (e.g., SQS queue URL) to Docker network alias for app containers.
 			if localstackDockerAlias != "" && localstackHostEndpoint != "" {
 				val = strings.ReplaceAll(val, localstackHostEndpoint, "http://"+localstackDockerAlias+":4566")
 			}
@@ -158,14 +197,68 @@ func ApplyTerraform(
 	}, nil
 }
 
-func resolveTerraformBinary() (string, bool, error) {
+func resolveTerraformRunner(dockerNetworkName string) (*terraformRunner, error) {
 	if p, err := exec.LookPath("tflocal"); err == nil {
-		return p, true, nil
+		return &terraformRunner{mode: tfModeTFLocal, bin: p}, nil
 	}
 	if p, err := exec.LookPath("terraform"); err == nil {
-		return p, false, nil
+		return &terraformRunner{mode: tfModeTerraform, bin: p}, nil
 	}
-	return "", false, fmt.Errorf("missing tflocal and terraform in PATH")
+	if p, err := exec.LookPath("docker"); err == nil {
+		cacheDir := filepath.Join(os.TempDir(), "mc-tf-plugin-cache")
+		_ = os.MkdirAll(cacheDir, 0o777)
+		_ = os.Chmod(cacheDir, 0o777)
+		return &terraformRunner{
+			mode:          tfModeDocker,
+			bin:           p,
+			dockerNetwork: dockerNetworkName,
+			pluginCache:   cacheDir,
+			selinux:       isSELinuxEnforcing(),
+		}, nil
+	}
+	return nil, fmt.Errorf("missing tflocal, terraform, and docker in PATH")
+}
+
+func (r *terraformRunner) exec(ctx context.Context, workDir string, env []string, timeout time.Duration, tfArgs ...string) ([]byte, error) {
+	if r.mode != tfModeDocker {
+		return runTFCommand(ctx, r.bin, workDir, env, timeout, tfArgs...)
+	}
+
+	wsMount := workDir + ":/workspace"
+	cacheMount := r.pluginCache + ":/plugin-cache"
+	if r.selinux {
+		wsMount += ":Z"
+		cacheMount += ":z"
+	}
+
+	netMode := "host"
+	if strings.TrimSpace(r.dockerNetwork) != "" {
+		netMode = r.dockerNetwork
+	}
+
+	dockerArgs := []string{
+		"run", "--rm",
+		"--label", "mc.managed=true",
+		"--network", netMode,
+		"-v", wsMount,
+		"-v", cacheMount,
+		"-w", "/workspace",
+		"-e", "TF_PLUGIN_CACHE_DIR=/plugin-cache",
+	}
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "AWS_") || strings.HasPrefix(entry, "TF_") {
+			dockerArgs = append(dockerArgs, "-e", entry)
+		}
+	}
+	dockerArgs = append(dockerArgs, dockerTerraformImage)
+	dockerArgs = append(dockerArgs, tfArgs...)
+
+	return runTFCommand(ctx, r.bin, workDir, env, timeout, dockerArgs...)
+}
+
+func isSELinuxEnforcing() bool {
+	raw, err := os.ReadFile("/sys/fs/selinux/enforce")
+	return err == nil && strings.TrimSpace(string(raw)) == "1"
 }
 
 func buildLocalStackTerraformEnv(endpoint, region string) []string {
@@ -173,7 +266,7 @@ func buildLocalStackTerraformEnv(endpoint, region string) []string {
 		region = "us-east-1"
 	}
 	env := []string{}
-	for _, k := range []string{"PATH", "HOME", "USER", "TMPDIR"} {
+	for _, k := range []string{"PATH", "HOME", "USER", "TMPDIR", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"} {
 		if v, ok := os.LookupEnv(k); ok {
 			env = append(env, k+"="+v)
 		}
@@ -293,7 +386,7 @@ func copyDirContents(src, dst string) error {
 			return err
 		}
 		defer in.Close()
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 		if err != nil {
 			return err
 		}

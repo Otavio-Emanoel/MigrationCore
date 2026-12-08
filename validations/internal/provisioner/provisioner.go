@@ -41,6 +41,7 @@ type TwinEnvironment struct {
 	TargetURL             string
 	LegacyPostgresDSN     string
 	TargetPostgresDSN     string
+	LegacyLocalStackURL   string
 	LocalStackURL         string
 	TFLocalApplied        bool
 	TFLocalResourcesCount int
@@ -143,29 +144,43 @@ func Provision(ctx context.Context, opts ProvisionOptions) (*TwinEnvironment, er
 		}
 	}
 
-	// 4. LocalStack Community + tflocal on Target Network
-	tfMappedEnv := make(map[string]string)
+	// 4. LocalStack Community + Terraform IaC on Legacy & Target Networks
+	legTFMappedEnv := make(map[string]string)
+	tgtTFMappedEnv := make(map[string]string)
 	lsRegion := cfg.Infrastructure.LocalStack.Region
 	if lsRegion == "" {
 		lsRegion = "us-east-1"
 	}
 	if cfg.Infrastructure.LocalStack.Enabled != nil && *cfg.Infrastructure.LocalStack.Enabled {
-		emitStage(opts.Emitter, "localstack_boot", "Starting LocalStack Community container", 35)
-		lsC, lsHostURL, err := startLocalStackContainer(ctx, opts.RunID, cfg.Infrastructure.LocalStack, targetNet, limits)
+		emitStage(opts.Emitter, "localstack_boot", "Starting isolated LocalStack Community containers for legacy and target", 35)
+		legLS, legLSHostURL, err := startLocalStackContainer(ctx, opts.RunID, "legacy", "legacy-localstack", cfg.Infrastructure.LocalStack, legacyNet, limits)
 		if err != nil {
-			return nil, &InfraError{Stage: "localstack", Message: "start LocalStack container", Cause: err}
+			return nil, &InfraError{Stage: "legacy_localstack", Message: "start legacy LocalStack container", Cause: err}
 		}
-		env.containers = append(env.containers, lsC)
-		env.LocalStackURL = lsHostURL
+		env.containers = append(env.containers, legLS)
+		env.LegacyLocalStackURL = legLSHostURL
+
+		tgtLS, tgtLSHostURL, err := startLocalStackContainer(ctx, opts.RunID, "infra", "target-localstack", cfg.Infrastructure.LocalStack, targetNet, limits)
+		if err != nil {
+			return nil, &InfraError{Stage: "localstack", Message: "start target LocalStack container", Cause: err}
+		}
+		env.containers = append(env.containers, tgtLS)
+		env.LocalStackURL = tgtLSHostURL
 
 		if cfg.Target.Terraform.Enabled {
-			tfRes, err := ApplyTerraform(ctx, cfg.Target.Terraform, opts.BaseDir, lsHostURL, "target-localstack", lsRegion, opts.Emitter)
+			tgtTFRes, err := ApplyTerraformWithNetwork(ctx, cfg.Target.Terraform, opts.BaseDir, tgtLSHostURL, "target-localstack", targetNet.Name, lsRegion, opts.Emitter)
 			if err != nil {
 				return nil, err
 			}
-			env.TFLocalApplied = tfRes.Applied
-			env.TFLocalResourcesCount = tfRes.ResourcesCount
-			maps.Copy(tfMappedEnv, tfRes.MappedEnvVars)
+			env.TFLocalApplied = tgtTFRes.Applied
+			env.TFLocalResourcesCount = tgtTFRes.ResourcesCount
+			maps.Copy(tgtTFMappedEnv, tgtTFRes.MappedEnvVars)
+
+			legTFRes, err := ApplyTerraformWithNetwork(ctx, cfg.Target.Terraform, opts.BaseDir, legLSHostURL, "legacy-localstack", legacyNet.Name, lsRegion, nil)
+			if err != nil {
+				return nil, err
+			}
+			maps.Copy(legTFMappedEnv, legTFRes.MappedEnvVars)
 		}
 	}
 
@@ -180,6 +195,15 @@ func Provision(ctx context.Context, opts ProvisionOptions) (*TwinEnvironment, er
 		legEnv[cfg.Legacy.Database.EnvURLVar] = legPGInternalDSN
 	}
 	maps.Copy(legEnv, legExtraEnv)
+	maps.Copy(legEnv, legTFMappedEnv)
+	if env.LegacyLocalStackURL != "" {
+		legEnv["AWS_ACCESS_KEY_ID"] = "test"
+		legEnv["AWS_SECRET_ACCESS_KEY"] = "test"
+		legEnv["AWS_SESSION_TOKEN"] = "test"
+		legEnv["AWS_DEFAULT_REGION"] = lsRegion
+		legEnv["AWS_REGION"] = lsRegion
+		legEnv["AWS_ENDPOINT_URL"] = "http://legacy-localstack:4566"
+	}
 
 	legApp, legURL, err := startAppContainer(ctx, appContainerSpec{
 		RunID:        opts.RunID,
@@ -213,7 +237,7 @@ func Provision(ctx context.Context, opts ProvisionOptions) (*TwinEnvironment, er
 	if cfg.Target.Database.EnvURLVar != "" {
 		tgtEnv[cfg.Target.Database.EnvURLVar] = tgtPGInternalDSN
 	}
-	maps.Copy(tgtEnv, tfMappedEnv)
+	maps.Copy(tgtEnv, tgtTFMappedEnv)
 	if env.LocalStackURL != "" {
 		// Force dummy AWS credentials & internal LocalStack endpoint.
 		tgtEnv["AWS_ACCESS_KEY_ID"] = "test"
@@ -401,6 +425,8 @@ func startPostgresContainer(
 func startLocalStackContainer(
 	ctx context.Context,
 	runID string,
+	role string,
+	alias string,
 	lsCfg config.LocalStackConfig,
 	nw *testcontainers.DockerNetwork,
 	limits config.ContainerLimitsConfig,
@@ -426,9 +452,9 @@ func startLocalStackContainer(
 			"DEFAULT_REGION":        lsCfg.Region,
 			"EAGER_SERVICE_LOADING": "1",
 		},
-		Labels:         twinLabels(runID, "infra"),
+		Labels:         twinLabels(runID, role),
 		Networks:       []string{nw.Name},
-		NetworkAliases: map[string][]string{nw.Name: {"target-localstack"}},
+		NetworkAliases: map[string][]string{nw.Name: {alias}},
 		WaitingFor: wait.ForHTTP("/_localstack/health").
 			WithPort("4566/tcp").
 			WithStatusCodeMatcher(func(status int) bool { return status == http.StatusOK }).

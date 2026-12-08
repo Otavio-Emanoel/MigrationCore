@@ -11,6 +11,8 @@ coverage.out
 
 # MigrationCore local runtime state
 .migrationcore/
+.demo-workspace/
+config.demo.yaml
 
 # Environment & secrets
 .env

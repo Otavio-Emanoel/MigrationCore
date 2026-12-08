@@ -173,7 +173,7 @@ func ExecuteValidationPipeline(
 	startTime time.Time,
 ) (*contracts.ParityReport, error) {
 	lsRegion := cfg.Infrastructure.LocalStack.Region
-	legCollector, err := comparator.NewTwinCollector(ctx, env.LegacyPostgresDSN, "", lsRegion)
+	legCollector, err := comparator.NewTwinCollector(ctx, env.LegacyPostgresDSN, env.LegacyLocalStackURL, lsRegion)
 	if err != nil {
 		return nil, err
 	}
