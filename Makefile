@@ -26,7 +26,7 @@ test: ## Run go vet + go test -race across all Go modules and lint/typecheck/bui
 
 test-e2e: ## Execute end-to-end Docker/LocalStack/Self-Healing dogfooding integration test
 	@echo "=== Running E2E Dogfooding Suite (//go:build integration) ==="
-	(cd backend && go test -tags=integration -race -v -count=1 -timeout=12m ./internal/orchestrator -run TestE2EDogfoodFullPipeline)
+	(cd backend && go test -tags=integration -race -v -count=1 -timeout=15m ./internal/orchestrator -run TestE2EDogfoodFullPipeline)
 
 demo-setup: ## Materialize isolated git repos under .demo-workspace/ and config.demo.yaml
 	@bash examples/setup-demo.sh

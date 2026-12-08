@@ -17,6 +17,7 @@ import (
 var (
 	tfResourceHdrRe = regexp.MustCompile(`resource\s+"(aws_sqs_queue|aws_s3_bucket|aws_dynamodb_table)"\s+"([A-Za-z0-9_-]+)"\s*\{`)
 	tfAttrNameRe    = regexp.MustCompile(`(?m)^\s*(?:name|bucket)\s*=\s*"([^"]+)"`)
+	tfAttrVarRe     = regexp.MustCompile(`(?m)^\s*(?:name|bucket)\s*=\s*var\.([A-Za-z0-9_-]+)`)
 	tfVarDefault    = regexp.MustCompile(`(?ms)variable\s+"([A-Za-z0-9_-]+)"\s*\{[^}]*?default\s*=\s*"([^"]+)"`)
 	tfRedriveRe     = regexp.MustCompile(`redrive_policy\s*=`)
 	tfVarInterp     = regexp.MustCompile(`\$\{var\.([A-Za-z0-9_-]+)\}`)
@@ -105,8 +106,8 @@ func ParseTerraformText(hcl string, overrides map[string]string) contracts.AWSRe
 	for _, block := range extractTFResources(hcl) {
 		resType, resLabel, body := block.resType, block.resLabel, block.body
 		name := resLabel
-		if nm := tfAttrNameRe.FindStringSubmatch(body); len(nm) > 1 {
-			name = resolveTFVars(nm[1], vars)
+		if resolvedAttr := extractTopLevelAttr(body, vars); resolvedAttr != "" {
+			name = resolvedAttr
 		}
 		if name == "" {
 			continue
@@ -133,6 +134,66 @@ func ParseTerraformText(hcl string, overrides map[string]string) contracts.AWSRe
 		S3Buckets:      sortedKeys(s3Set),
 		DynamoDBTables: sortedKeys(ddbSet),
 	}
+}
+
+func extractTopLevelAttr(body string, vars map[string]string) string {
+	depth := 0
+	inQuote := false
+	escaped := false
+	var line strings.Builder
+
+	evalLine := func(rawLine string) string {
+		if nm := tfAttrNameRe.FindStringSubmatch(rawLine); len(nm) > 1 {
+			return resolveTFVars(nm[1], vars)
+		}
+		if vm := tfAttrVarRe.FindStringSubmatch(rawLine); len(vm) > 1 {
+			if val, ok := vars[vm[1]]; ok && strings.TrimSpace(val) != "" {
+				return val
+			}
+		}
+		return ""
+	}
+
+	for i := 0; i < len(body); i++ {
+		ch := body[i]
+		if ch == '\n' {
+			if depth == 0 && !inQuote {
+				if val := evalLine(line.String()); val != "" {
+					return val
+				}
+			}
+			line.Reset()
+			continue
+		}
+		line.WriteByte(ch)
+
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuote {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inQuote = true
+		case '{':
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	if depth == 0 && !inQuote && line.Len() > 0 {
+		return evalLine(line.String())
+	}
+	return ""
 }
 
 func resolveTFVars(s string, vars map[string]string) string {
