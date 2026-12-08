@@ -282,6 +282,6 @@ func (a *CLIAdapter) allowedEnv() []string {
 			env = append(env, k+"="+v)
 		}
 	}
-	env = append(env, "TERM=dumb")
+	env = append(env, "TERM=dumb", "GOWORK=off")
 	return env
 }

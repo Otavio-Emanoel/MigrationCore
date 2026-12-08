@@ -105,7 +105,7 @@ func minimalBuildEnv() []string {
 			env = append(env, k+"="+v)
 		}
 	}
-	env = append(env, "TERM=dumb", "CGO_ENABLED=0")
+	env = append(env, "TERM=dumb", "CGO_ENABLED=0", "GOWORK=off")
 	return env
 }
 
