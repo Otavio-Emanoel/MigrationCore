@@ -1,0 +1,35 @@
+# Binaries & build artifacts
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.out
+
+# MigrationCore local runtime state
+.migrationcore/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Node / Next.js (frontend/)
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/npm-debug.log*
+
+# Terraform / LocalStack
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars.json
+!localstack.tfvars
+
+# OS / IDE
+.DS_Store
+Thumbs.db
