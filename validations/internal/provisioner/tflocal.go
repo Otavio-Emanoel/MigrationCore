@@ -1,0 +1,304 @@
+package provisioner
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/migrationcore/migrationcore/shared/config"
+	"github.com/migrationcore/migrationcore/shared/ipc"
+)
+
+// InfraError indicates a Docker, LocalStack, or Terraform/tflocal provisioning failure.
+type InfraError struct {
+	Stage   string
+	Message string
+	Cause   error
+}
+
+func (e *InfraError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("infra error at %s: %s: %v", e.Stage, e.Message, e.Cause)
+	}
+	return fmt.Sprintf("infra error at %s: %s", e.Stage, e.Message)
+}
+
+func (e *InfraError) Unwrap() error {
+	return e.Cause
+}
+
+// TerraformResult summarizes outputs and environment variables produced by tflocal apply.
+type TerraformResult struct {
+	Applied        bool
+	ResourcesCount int
+	Outputs        map[string]string
+	MappedEnvVars  map[string]string
+}
+
+// ApplyTerraform copies tfCfg.Dir into an isolated temporary workspace, provisions resources against
+// LocalStack at localstackHostEndpoint using tflocal (or terraform with generated LocalStack overrides),
+// and maps configured Terraform outputs into target container environment variables.
+func ApplyTerraform(
+	ctx context.Context,
+	tfCfg config.TerraformConfig,
+	baseDir string,
+	localstackHostEndpoint string,
+	localstackDockerAlias string,
+	region string,
+	emitter *ipc.Emitter,
+) (*TerraformResult, error) {
+	if !tfCfg.Enabled {
+		return &TerraformResult{
+			Applied:       false,
+			Outputs:       map[string]string{},
+			MappedEnvVars: map[string]string{},
+		}, nil
+	}
+
+	tfBin, isTFLocal, err := resolveTerraformBinary()
+	if err != nil {
+		return nil, &InfraError{
+			Stage:   "tflocal_lookup",
+			Message: "neither tflocal nor terraform binary found in PATH",
+			Cause:   err,
+		}
+	}
+
+	srcDir := tfCfg.Dir
+	if !filepath.IsAbs(srcDir) && baseDir != "" {
+		srcDir = filepath.Join(baseDir, srcDir)
+	}
+	info, err := os.Stat(srcDir)
+	if err != nil || !info.IsDir() {
+		return nil, &InfraError{
+			Stage:   "tflocal_dir",
+			Message: fmt.Sprintf("terraform directory %q does not exist", srcDir),
+			Cause:   err,
+		}
+	}
+
+	// Work on an isolated copy so .terraform/ and terraform.tfstate never pollute the target repo/worktree.
+	workDir, err := os.MkdirTemp("", "mc-tflocal-*")
+	if err != nil {
+		return nil, &InfraError{Stage: "tflocal_tmpdir", Message: "create temp dir", Cause: err}
+	}
+	defer func() { _ = os.RemoveAll(workDir) }()
+
+	if err := copyDirContents(srcDir, workDir); err != nil {
+		return nil, &InfraError{Stage: "tflocal_copy", Message: "copy terraform files", Cause: err}
+	}
+
+	if !isTFLocal {
+		override := generateLocalStackOverrideTF(localstackHostEndpoint, region)
+		if err := os.WriteFile(filepath.Join(workDir, "_mc_localstack_override.tf"), []byte(override), 0o600); err != nil {
+			return nil, &InfraError{Stage: "tflocal_override", Message: "write localstack override", Cause: err}
+		}
+	}
+
+	env := buildLocalStackTerraformEnv(localstackHostEndpoint, region)
+
+	if emitter != nil {
+		_ = emitter.EmitProgress("tflocal_apply", "Initializing and applying Terraform manifests against LocalStack", 40)
+	}
+
+	if _, err := runTFCommand(ctx, tfBin, workDir, env, 90*time.Second, "init", "-input=false", "-no-color"); err != nil {
+		return nil, &InfraError{Stage: "tflocal_init", Message: "terraform init failed", Cause: err}
+	}
+	if _, err := runTFCommand(ctx, tfBin, workDir, env, 45*time.Second, "validate", "-no-color"); err != nil {
+		return nil, &InfraError{Stage: "tflocal_validate", Message: "terraform validate failed", Cause: err}
+	}
+
+	applyArgs := []string{"apply", "-auto-approve", "-input=false", "-no-color"}
+	for _, vf := range tfCfg.VarFiles {
+		applyArgs = append(applyArgs, "-var-file="+vf)
+	}
+	if _, err := runTFCommand(ctx, tfBin, workDir, env, 180*time.Second, applyArgs...); err != nil {
+		return nil, &InfraError{Stage: "tflocal_apply", Message: "terraform apply failed", Cause: err}
+	}
+
+	outRaw, err := runTFCommand(ctx, tfBin, workDir, env, 30*time.Second, "output", "-json")
+	if err != nil {
+		return nil, &InfraError{Stage: "tflocal_output", Message: "terraform output failed", Cause: err}
+	}
+
+	outputs, err := parseTerraformOutputsJSON(outRaw)
+	if err != nil {
+		return nil, &InfraError{Stage: "tflocal_output", Message: "parse terraform outputs", Cause: err}
+	}
+
+	resCount := countStateResources(filepath.Join(workDir, "terraform.tfstate"))
+
+	mappedEnv := make(map[string]string, len(tfCfg.EnvOutputMapping))
+	for outKey, envVar := range tfCfg.EnvOutputMapping {
+		if val, ok := outputs[outKey]; ok {
+			// Rewrite host loopback endpoint in URL outputs (e.g., SQS queue URL) to Docker network alias for target-app.
+			if localstackDockerAlias != "" && localstackHostEndpoint != "" {
+				val = strings.ReplaceAll(val, localstackHostEndpoint, "http://"+localstackDockerAlias+":4566")
+			}
+			mappedEnv[envVar] = val
+		}
+	}
+
+	if emitter != nil {
+		_ = emitter.EmitProgress("tflocal_apply", fmt.Sprintf("Applied %d AWS resource(s) in LocalStack", resCount), 55)
+	}
+
+	return &TerraformResult{
+		Applied:        true,
+		ResourcesCount: resCount,
+		Outputs:        outputs,
+		MappedEnvVars:  mappedEnv,
+	}, nil
+}
+
+func resolveTerraformBinary() (string, bool, error) {
+	if p, err := exec.LookPath("tflocal"); err == nil {
+		return p, true, nil
+	}
+	if p, err := exec.LookPath("terraform"); err == nil {
+		return p, false, nil
+	}
+	return "", false, fmt.Errorf("missing tflocal and terraform in PATH")
+}
+
+func buildLocalStackTerraformEnv(endpoint, region string) []string {
+	if region == "" {
+		region = "us-east-1"
+	}
+	env := []string{}
+	for _, k := range []string{"PATH", "HOME", "USER", "TMPDIR"} {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	// Strictly dummy credentials isolated to LocalStack.
+	env = append(env,
+		"AWS_ACCESS_KEY_ID=test",
+		"AWS_SECRET_ACCESS_KEY=test",
+		"AWS_SESSION_TOKEN=test",
+		"AWS_DEFAULT_REGION="+region,
+		"AWS_REGION="+region,
+		"AWS_ENDPOINT_URL="+endpoint,
+		"TF_IN_AUTOMATION=1",
+	)
+	return env
+}
+
+func generateLocalStackOverrideTF(endpoint, region string) string {
+	if region == "" {
+		region = "us-east-1"
+	}
+	return fmt.Sprintf(`provider "aws" {
+  region                      = %q
+  access_key                  = "test"
+  secret_key                  = "test"
+  skip_credentials_validation = true
+  skip_metadata_api_check     = true
+  skip_requesting_account_id  = true
+  s3_use_path_style           = true
+
+  endpoints {
+    sqs      = %q
+    s3       = %q
+    dynamodb = %q
+    sns      = %q
+  }
+}
+`, region, endpoint, endpoint, endpoint, endpoint)
+}
+
+func runTFCommand(ctx context.Context, bin, dir string, env []string, timeout time.Duration, args ...string) ([]byte, error) {
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, bin, args...)
+	cmd.Dir = dir
+	cmd.Stdin = nil
+	cmd.Env = env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return out, fmt.Errorf("%s %s: %w (%s)", filepath.Base(bin), strings.Join(args, " "), err, tailText(string(out), 500))
+	}
+	return out, nil
+}
+
+func parseTerraformOutputsJSON(raw []byte) (map[string]string, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "{}" {
+		return map[string]string{}, nil
+	}
+	var parsed map[string]struct {
+		Value any `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(parsed))
+	for k, v := range parsed {
+		out[k] = fmt.Sprint(v.Value)
+	}
+	return out, nil
+}
+
+func countStateResources(statePath string) int {
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		return 0
+	}
+	var st struct {
+		Resources []any `json:"resources"`
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return 0
+	}
+	return len(st.Resources)
+}
+
+func copyDirContents(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == ".terraform" {
+				return filepath.SkipDir
+			}
+			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
+		}
+		target := filepath.Join(dst, rel)
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			return err
+		}
+		defer out.Close()
+		_, err = io.Copy(out, in)
+		return err
+	})
+}
