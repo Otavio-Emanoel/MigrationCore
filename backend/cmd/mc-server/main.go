@@ -14,12 +14,7 @@ import (
 	"github.com/migrationcore/migrationcore/backend/internal/orchestrator"
 	"github.com/migrationcore/migrationcore/backend/internal/security"
 	"github.com/migrationcore/migrationcore/backend/internal/store"
-)
-
-const (
-	exitOK          = 0
-	exitInternalErr = 1
-	exitConfigErr   = 10
+	"github.com/migrationcore/migrationcore/shared/ipc"
 )
 
 func main() {
@@ -34,7 +29,7 @@ func run(args []string) int {
 	sqliteOverride := fs.String("sqlite-path", "", "override server.sqlite_path (useful for smoke checks)")
 
 	if err := fs.Parse(args); err != nil {
-		return exitConfigErr
+		return ipc.ExitConfigError
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -45,7 +40,7 @@ func run(args []string) int {
 		absCfg, err := filepath.Abs(*configPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "resolve config path: %v\n", err)
-			return exitConfigErr
+			return ipc.ExitConfigError
 		}
 		valOpts = append(valOpts, config.WithFilesystemCheck(filepath.Dir(absCfg)))
 	}
@@ -55,9 +50,9 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		var valErrs *config.ValidationErrors
 		if errors.As(err, &valErrs) || os.IsNotExist(err) {
-			return exitConfigErr
+			return ipc.ExitConfigError
 		}
-		return exitConfigErr
+		return ipc.ExitConfigError
 	}
 
 	dbPath := cfg.Server.SQLitePath
@@ -68,7 +63,7 @@ func run(args []string) int {
 	st, err := store.Open(ctx, dbPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "store init error: %v\n", err)
-		return exitInternalErr
+		return ipc.ExitInternalError
 	}
 	defer st.Close()
 
@@ -78,7 +73,7 @@ func run(args []string) int {
 	)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "security redactor error: %v\n", err)
-		return exitConfigErr
+		return ipc.ExitConfigError
 	}
 
 	machine := orchestrator.NewMachine(st, cfg, redactor, orchestrator.NewEventBus())
@@ -86,12 +81,12 @@ func run(args []string) int {
 	if *validateOnly {
 		fmt.Printf("MigrationCore bootstrap verified: project=%s hash=%s sqlite=%s states=%d\n",
 			cfg.Project.Name, cfgHash, dbPath, len(orchestrator.ValidStates()))
-		return exitOK
+		return ipc.ExitOK
 	}
 
 	fmt.Printf("mc-server initialized (project=%s, sqlite=%s, addr=%s:%d). Waiting for shutdown signal (REST/SSE server scheduled for Phase 4)...\n",
 		cfg.Project.Name, dbPath, cfg.Server.Host, cfg.Server.Port)
 	_ = machine
 	<-ctx.Done()
-	return exitOK
+	return ipc.ExitOK
 }
