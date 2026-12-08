@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -60,6 +61,7 @@ func Provision(ctx context.Context, opts ProvisionOptions) (*TwinEnvironment, er
 		return nil, &InfraError{Stage: "provision_init", Message: "config is nil"}
 	}
 	cfg := opts.Config
+	ensureRyukSELinuxConfig()
 	env := &TwinEnvironment{RunID: opts.RunID}
 
 	success := false
@@ -647,5 +649,15 @@ func stripDockerLogHeader(s string) string {
 func emitStage(em *ipc.Emitter, stage, msg string, pct int) {
 	if em != nil {
 		_ = em.EmitProgress(stage, msg, pct)
+	}
+}
+
+func ensureRyukSELinuxConfig() {
+	if os.Getenv("TESTCONTAINERS_RYUK_CONTAINER_PRIVILEGED") != "" {
+		return
+	}
+	raw, err := os.ReadFile("/sys/fs/selinux/enforce")
+	if err == nil && strings.TrimSpace(string(raw)) == "1" {
+		_ = os.Setenv("TESTCONTAINERS_RYUK_CONTAINER_PRIVILEGED", "true")
 	}
 }
