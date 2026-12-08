@@ -5,17 +5,24 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
+	"time"
 
+	"github.com/migrationcore/migrationcore/backend/internal/api"
 	"github.com/migrationcore/migrationcore/backend/internal/config"
 	"github.com/migrationcore/migrationcore/backend/internal/orchestrator"
 	"github.com/migrationcore/migrationcore/backend/internal/security"
 	"github.com/migrationcore/migrationcore/backend/internal/store"
 	"github.com/migrationcore/migrationcore/shared/ipc"
 )
+
+const serverVersion = "0.1.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -27,25 +34,29 @@ func run(args []string) int {
 	validateOnly := fs.Bool("validate-config", false, "validate config.yaml, initialize SQLite schema, and exit")
 	checkFS := fs.Bool("check-fs", false, "verify legacy.repo_path and target.repo_path exist on disk")
 	sqliteOverride := fs.String("sqlite-path", "", "override server.sqlite_path (useful for smoke checks)")
+	workerBin := fs.String("worker-bin", "mc-worker", "path or name of mc-worker binary")
+	validatorBin := fs.String("validator-bin", "mc-validator", "path or name of mc-validator binary")
 
 	if err := fs.Parse(args); err != nil {
 		return ipc.ExitConfigError
 	}
+
+	absCfg, err := filepath.Abs(*configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve config path: %v\n", err)
+		return ipc.ExitConfigError
+	}
+	baseDir := filepath.Dir(absCfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	var valOpts []config.ValidateOption
 	if *checkFS {
-		absCfg, err := filepath.Abs(*configPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "resolve config path: %v\n", err)
-			return ipc.ExitConfigError
-		}
-		valOpts = append(valOpts, config.WithFilesystemCheck(filepath.Dir(absCfg)))
+		valOpts = append(valOpts, config.WithFilesystemCheck(baseDir))
 	}
 
-	cfg, _, cfgHash, err := config.Load(*configPath, valOpts...)
+	cfg, cfgRaw, cfgHash, err := config.Load(absCfg, valOpts...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		var valErrs *config.ValidationErrors
@@ -55,7 +66,7 @@ func run(args []string) int {
 		return ipc.ExitConfigError
 	}
 
-	dbPath := cfg.Server.SQLitePath
+	dbPath := resolveConfigPath(baseDir, cfg.Server.SQLitePath)
 	if *sqliteOverride != "" {
 		dbPath = *sqliteOverride
 	}
@@ -84,9 +95,63 @@ func run(args []string) int {
 		return ipc.ExitOK
 	}
 
-	fmt.Printf("mc-server initialized (project=%s, sqlite=%s, addr=%s:%d). Waiting for shutdown signal (REST/SSE server scheduled for Phase 4)...\n",
-		cfg.Project.Name, dbPath, cfg.Server.Host, cfg.Server.Port)
-	_ = machine
-	<-ctx.Done()
+	apiSrv := api.NewServer(api.ServerOptions{
+		Store:           st,
+		Config:          cfg,
+		ConfigRaw:       cfgRaw,
+		ConfigHash:      cfgHash,
+		ConfigPath:      absCfg,
+		BaseDir:         baseDir,
+		Machine:         machine,
+		Redactor:        redactor,
+		WorkerBinary:    *workerBin,
+		ValidatorBinary: *validatorBin,
+		Version:         serverVersion,
+	})
+
+	addr := net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port))
+	httpServer := &http.Server{
+		Addr:              addr,
+		Handler:           apiSrv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      0, // Disabled so long-lived SSE /events streams remain open.
+		IdleTimeout:       120 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Printf("mc-server listening on http://%s (project=%s, sqlite=%s)\n",
+			addr, cfg.Project.Name, dbPath)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+	case srvErr := <-errCh:
+		if srvErr != nil {
+			fmt.Fprintf(os.Stderr, "http server error: %v\n", srvErr)
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = apiSrv.Shutdown(shutdownCtx)
+			return ipc.ExitInternalError
+		}
+		return ipc.ExitOK
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_ = httpServer.Shutdown(shutdownCtx)
+	_ = apiSrv.Shutdown(shutdownCtx)
 	return ipc.ExitOK
+}
+
+func resolveConfigPath(baseDir, p string) string {
+	if p == "" || p == ":memory:" || filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Clean(filepath.Join(baseDir, p))
 }

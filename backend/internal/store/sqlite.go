@@ -144,6 +144,14 @@ func (s *Store) Close() error {
 	return errors.Join(errs...)
 }
 
+// Ping verifies the SQLite reader pool is reachable.
+func (s *Store) Ping(ctx context.Context) error {
+	if s == nil || s.reader == nil {
+		return errors.New("sqlite store is closed")
+	}
+	return s.reader.PingContext(ctx)
+}
+
 // QueryPragma returns the current string value of a SQLite PRAGMA (useful in diagnostics/tests).
 func (s *Store) QueryPragma(ctx context.Context, name string) (string, error) {
 	var val string
