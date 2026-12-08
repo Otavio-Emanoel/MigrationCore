@@ -1,0 +1,7 @@
+services:
+  orders-legacy:
+    image: orders-legacy:test
+    environment:
+      SPRING_PROFILES_ACTIVE: test
+      ORDER_STORAGE_DIR: /var/data/invoices
+      RABBITMQ_URL: amqp://legacy-broker:5672

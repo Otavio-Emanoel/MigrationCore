@@ -1,0 +1,61 @@
+openapi: "3.0.3"
+info:
+  title: Orders Service API
+  version: "1.0.0"
+paths:
+  /v1/orders:
+    post:
+      summary: Create a new order
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrderRequest"
+      responses:
+        "201":
+          description: Created
+        "422":
+          description: Validation error
+  /v1/orders/{id}:
+    get:
+      summary: Fetch an order by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Found
+        "404":
+          description: Not found
+components:
+  schemas:
+    CreateOrderRequest:
+      type: object
+      required: [customer_id, currency, items]
+      properties:
+        customer_id:
+          type: string
+          example: "cust-100"
+        currency:
+          type: string
+          enum: ["BRL", "USD"]
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [sku, quantity, unit_price]
+            properties:
+              sku:
+                type: string
+                example: "SKU-BOOK-01"
+              quantity:
+                type: integer
+                example: 2
+              unit_price:
+                type: number
+                example: 49.90
