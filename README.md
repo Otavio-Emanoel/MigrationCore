@@ -1,72 +1,93 @@
 # MigrationCore
 
-> **Automated behavioral parity validation and self-healing engine for microservice migrations.**
+> **Self-hosted behavioral parity validator and BYO-CLI self-healing orchestrator for microservice migrations.**
 
-Most AI migration tools stop at translating syntax. **MigrationCore** solves the hardest part of migrating a legacy microservice: **proving behavioral equivalence before anything reaches production.**
-
-Given a **legacy service** and a **migrated target service** (written manually or generated via AI coding tools), MigrationCore spins up both in isolated ephemeral environments using **Testcontainers**, **LocalStack**, and **Terraform**, runs differential traffic and side-effect assertions, and orchestrates local **BYO-CLI** AI agents (e.g., Claude Code, Antigravity CLI) to automatically diagnose and patch regressions.
+MigrationCore goes beyond syntax translation by proving behavioral equivalence between a **legacy microservice** and a **migrated target microservice** before production rollout. It spins up isolated ephemeral twin stacks using **Testcontainers**, **PostgreSQL**, **LocalStack**, and **Terraform (`tflocal`)**, executes deterministic differential HTTP and side-effect assertions, computes a multi-dimensional **Parity Score**, and drives local headless AI CLIs inside sandboxed `git worktree` copies to heal detected regressions.
 
 ---
 
-## Why MigrationCore?
+## Architecture Overview
 
-- **Syntax translation is solved; confidence isn't.** Teams struggle to verify that a rewritten service preserves edge cases, HTTP status codes, database side effects, and async queue behavior.
-- **No API key lock-in (Bring-Your-Own-CLI):** Instead of hardcoding paid LLM SDKs, MigrationCore drives local CLI coding agents installed on the developer's machine.
-- **Ephemeral AWS Validation:** Infrastructure manifests (Terraform) and cloud dependencies (SQS, S3, DynamoDB, PostgreSQL) are provisioned and torn down locally via `tflocal` and Testcontainers.
-
----
-
-## How It Works (4-Stage Pipeline)
-
-1. **Contract Discovery (`workers/`)**
-   Static analysis (AST / OpenAPI / SQL schema inspection) extracts HTTP endpoints, DTOs, environment variables, and cloud/database dependencies from both repositories to build a shared test plan.
-2. **Ephemeral Twin Provisioning (`validations/`)**
-   Spins up isolated environments for both the **legacy** and **target** services using Docker, Testcontainers, LocalStack, and `tflocal apply`.
-3. **Differential & Side-Effect Testing (`validations/`)**
-   Replays identical HTTP requests and load scenarios against both stacks simultaneously, comparing:
-   - HTTP status codes and normalized JSON payloads (ignoring dynamic fields like UUIDs and timestamps)
-   - Database row/state mutations (PostgreSQL)
-   - Cloud side effects (SQS messages, DLQs, S3 objects)
-   - Latency deltas
-4. **BYO-CLI Self-Healing Loop (`backend/` + `frontend/`)**
-   When a behavioral mismatch is detected, MigrationCore sends the exact request/response diff, container logs, and stack traces to the configured local AI CLI to patch the target repository, then re-runs validation until parity is reached (or max retries are hit).
-   Every stage, diff, and parity score is streamed in real time to the **Next.js Control Plane**.
-
----
-
-## Repository Structure
+MigrationCore is organized as a Go workspace (`go.work`) plus a Next.js App Router Control Plane:
 
 ```text
 MigrationCore/
-├── backend/       # Go orchestrator, state machine, BYO-CLI runners, and SSE/API server
-├── frontend/      # Next.js + TypeScript + Tailwind Control Plane UI
-├── workers/       # AST/contract parsers and test-plan generators
-├── validations/   # Testcontainers, LocalStack, Terraform (tflocal), and parity runners
-└── config.yaml    # Root pipeline configuration (CLI provider, stacks, normalization rules, retries)
+├── shared/       # Shared config loader/validator, data contracts (test-plan, parity-report, diagnostic), NDJSON IPC
+├── workers/      # Static contract discovery CLI (`mc-worker`): OpenAPI 3.x, source parsers, SQL DDL, Terraform/Compose IaC
+├── validations/  # Ephemeral twin runner CLI (`mc-validator`): Testcontainers, PostgreSQL, LocalStack + Terraform, probes & scorer
+├── backend/      # Control Plane daemon (`mc-server`): SQLite WAL store, 12-state machine, git worktree Tamper Guard, BYO-CLI healer, REST/SSE API
+├── frontend/     # Next.js 15 + TypeScript + Tailwind Control Plane UI (`/` dashboard, parity breakdown, diff inspector, healing timeline)
+├── examples/     # Full containerized demo pair (`orders-legacy` Node/Express -> `orders-target` Go + Terraform + LocalStack)
+├── docs/         # Immutable Spec-Driven Development architecture, flows, contracts, security & API docs
+└── Makefile      # Developer ergonomics (`build`, `test`, `test-e2e`, `demo-setup`, `dev`, `clean`)
 ```
 
 ---
 
-## Tech Stack
+## Prerequisites
 
-- **Orchestrator & Engine:** Go (Golang)
-- **Control Plane UI:** Next.js, TypeScript, Tailwind CSS
-- **Ephemeral Infra & IaC:** Docker, Testcontainers, LocalStack, Terraform (`tflocal`)
-- **AI Execution Layer:** Bring-Your-Own-CLI adapters (Claude Code, Antigravity CLI, etc.)
-
----
-
-## MVP Roadmap
-
-- [ ] Root `config.yaml` schema and Go state machine core
-- [ ] Contract discovery worker (OpenAPI / AST route extractor)
-- [ ] Ephemeral twin runner (Legacy vs. Target with Testcontainers + LocalStack)
-- [ ] Differential HTTP & side-effect comparator with field normalization
-- [ ] BYO-CLI adapter with isolated git worktree patching & rollback
-- [ ] Real-time Next.js Control Plane (Parity Score, live logs, and diff inspector)
+* **Docker Engine** (running daemon reachable by the current user)
+* **Go** `1.24+` (tested with `1.26.11`)
+* **Node.js** `20+` and `npm` (tested with Node `22.23.1`)
+* **Git** `2.30+` (for `git worktree` sandboxing and branch/patch export)
+* **Terraform / `tflocal`** *(optional — if absent on `$PATH`, `mc-validator` automatically falls back to containerized `hashicorp/terraform:1.9` wired to the ephemeral LocalStack network)*
+* **BYO-CLI Provider** *(optional for live healing)*: `claude` (`claude-code`), `agy` (`antigravity`), `gemini` (`gemini-cli`), `codex`, or `custom`.
 
 ---
 
-## License
+## Quickstart (3 Steps)
 
-MIT
+1. **Build the engine binaries (`bin/mc-server`, `bin/mc-worker`, `bin/mc-validator`):**
+   ```bash
+   make build
+   ```
+2. **Materialize isolated demo Git repositories (`.demo-workspace/`) and `config.demo.yaml`:**
+   ```bash
+   make demo-setup
+   ```
+3. **Start the Control Plane backend (`127.0.0.1:8080`) and Web UI (`http://localhost:3000`):**
+   ```bash
+   make dev
+   ```
+
+Press `Ctrl+C` to stop both processes cleanly, or run `make clean` to remove build outputs, `.demo-workspace/`, and any managed Docker resources (`label=mc.managed=true`).
+
+---
+
+## 12-State Execution Engine & Security Guardrails
+
+Runs persist in embedded **SQLite (WAL mode)** and progress through 12 deterministic states:
+
+`IDLE` &rarr; `PREFLIGHT` &rarr; `DISCOVERING` &rarr; `PROVISIONING` &rarr; `VALIDATING` &rarr; `EVALUATING` &rarr; (`HEALING_PREPARE` &rarr; `HEALING_RUNNING` &rarr; `ROLLING_BACK`)* &rarr; `VERIFIED` | `FAILED` | `CANCELLED`
+
+* **Isolated Git Worktree Sandboxing:** The user's primary working tree is never edited during healing; all AI edits happen in `.migrationcore/worktrees/<runId>`.
+* **Tamper Guard:** Rejects symlink escapes outside the worktree, forbidden path modifications (`config.yaml`, `workers/**`, `validations/**`, `.git/**`), or excessive diffs (`max_files_modified`, `max_diff_lines`), triggering automatic rollback to `target_best_sha`.
+* **Secret Redaction (`security.Redactor`):** Masks PEM private keys, DSN credentials, JWT bearer tokens, AWS keys, `.env` secrets, and high-entropy sensitive headers before persistence, SSE streaming, or AI prompt generation.
+* **Rollback on Regression:** If a healed build lowers `ParityScore` below `best_parity_score`, the orchestrator transitions to `ROLLING_BACK` and restores the best checkpoint commit.
+
+---
+
+## Parity Score Dimensions
+
+Each validation iteration scores active dimensions and renormalizes weights dynamically across observed probes:
+
+| Dimension | Default Weight | What Is Verified Differentially |
+| :--- | :---: | :--- |
+| `http` | 40% | Status codes, whitelisted headers, and JSON bodies after dynamic path/regex/float normalization |
+| `postgres` | 25% | Per-table row count deltas and normalized column diffs across `orders` and monitored tables |
+| `sqs` | 15% | Messages published to target queues and unwanted deviations routed to Dead Letter Queues (`-dlq`) |
+| `s3` | 10% | Object counts, `Content-Type`, byte size delta, and SHA-256 checksums |
+| `dynamodb` | 5% | Audited item count deltas and normalized attribute diffs |
+| `latency` | 5% | Concurrent load profile `p95` regression and error rate bounds |
+
+---
+
+## Testing & Verification
+
+```bash
+# Unit/integration Go tests (-race) + Next.js lint, typecheck, and production build
+make test
+
+# Full end-to-end dogfooding test (Docker + PostgreSQL + LocalStack + Terraform + Self-Healing Loop)
+make test-e2e
+```
