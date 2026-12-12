@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -335,5 +336,95 @@ func TestShouldAcceptRevalidation(t *testing.T) {
 	}
 	if ok, _ := ShouldAcceptRevalidation(70.0, 2, mkReport(70.0, 2, false)); ok {
 		t.Error("expected zero improvement rejected")
+	}
+}
+
+func TestCLIAdapterBuildInvocation(t *testing.T) {
+	t.Parallel()
+
+	req := ExecuteRequest{
+		WorktreeDir:        "/tmp/wt-run",
+		DiagnosticJSONPath: "/tmp/diag.json",
+		PromptFilePath:     "/tmp/prompt.md",
+		PromptText:         "Fix parity mismatch",
+	}
+
+	cases := []struct {
+		name     string
+		cfg      config.AIConfig
+		wantBin  string
+		wantArgs []string
+	}{
+		{
+			name:    "antigravity default model",
+			cfg:     config.AIConfig{Provider: "antigravity", Model: "default"},
+			wantBin: "agy",
+			wantArgs: []string{
+				"-p", "Fix parity mismatch",
+				"--mode", "accept-edits",
+				"--output-format", "stream-json",
+				"--disable-slash-commands",
+			},
+		},
+		{
+			name:    "claude-code explicit model",
+			cfg:     config.AIConfig{Provider: "claude-code", Model: "sonnet"},
+			wantBin: "claude",
+			wantArgs: []string{
+				"-p", "Fix parity mismatch",
+				"--output-format", "stream-json",
+				"--verbose",
+				"--permission-mode", "acceptEdits",
+				"--allowedTools", "Read,Edit,Write,Bash(go test:*)",
+				"--model", "sonnet",
+			},
+		},
+		{
+			name:    "gemini-cli stream-json",
+			cfg:     config.AIConfig{Provider: "gemini-cli", Model: "gemini-2.5-pro"},
+			wantBin: "gemini",
+			wantArgs: []string{
+				"-p", "Fix parity mismatch",
+				"--output-format", "stream-json",
+				"--approval-mode", "auto_edit",
+				"--model", "gemini-2.5-pro",
+			},
+		},
+		{
+			name:    "codex default",
+			cfg:     config.AIConfig{Provider: "codex", Model: "default"},
+			wantBin: "codex",
+			wantArgs: []string{
+				"exec", "--full-auto",
+				"--cd", "/tmp/wt-run",
+				"Fix parity mismatch",
+			},
+		},
+		{
+			name: "custom template args",
+			cfg: config.AIConfig{
+				Provider: "custom",
+				Custom: config.CustomAIConfig{
+					Command: "/usr/local/bin/my-agent",
+					Args:    []string{"--dir={{work_dir}}", "--prompt={{prompt_file}}", "--diag={{diagnostic_json}}"},
+				},
+			},
+			wantBin:  "/usr/local/bin/my-agent",
+			wantArgs: []string{"--dir=/tmp/wt-run", "--prompt=/tmp/prompt.md", "--diag=/tmp/diag.json"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			adapter := NewCLIAdapter(tc.cfg, nil)
+			bin, args := adapter.buildInvocation(req)
+			if bin != tc.wantBin {
+				t.Fatalf("binary = %q, want %q", bin, tc.wantBin)
+			}
+			if !slices.Equal(args, tc.wantArgs) {
+				t.Fatalf("args = %#v, want %#v", args, tc.wantArgs)
+			}
+		})
 	}
 }

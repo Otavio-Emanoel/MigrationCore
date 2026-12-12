@@ -213,9 +213,10 @@ func (a *CLIAdapter) buildInvocation(req ExecuteRequest) (string, []string) {
 
 	case "antigravity":
 		args := []string{
-			"exec", "--non-interactive",
-			"--workspace", req.WorktreeDir,
-			"--prompt-file", req.PromptFilePath,
+			"-p", req.PromptText,
+			"--mode", "accept-edits",
+			"--output-format", "stream-json",
+			"--disable-slash-commands",
 		}
 		if a.cfg.Model != "" && a.cfg.Model != "default" {
 			args = append(args, "--model", a.cfg.Model)
@@ -225,7 +226,7 @@ func (a *CLIAdapter) buildInvocation(req ExecuteRequest) (string, []string) {
 	case "gemini-cli":
 		args := []string{
 			"-p", req.PromptText,
-			"--output-format", "json",
+			"--output-format", "stream-json",
 			"--approval-mode", "auto_edit",
 		}
 		if a.cfg.Model != "" && a.cfg.Model != "default" {

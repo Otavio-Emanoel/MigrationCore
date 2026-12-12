@@ -25,6 +25,30 @@ init_git_repo() {
 init_git_repo "${DEMO_DIR}/orders-legacy" "chore: initial orders-legacy snapshot"
 init_git_repo "${DEMO_DIR}/orders-target" "chore: initial orders-target migration baseline"
 
+AI_PROVIDER="${MC_DEMO_AI_PROVIDER:-}"
+AI_MODEL="${MC_DEMO_AI_MODEL:-}"
+
+if [ -z "${AI_PROVIDER}" ]; then
+  if command -v agy >/dev/null 2>&1; then
+    AI_PROVIDER="antigravity"
+    AI_MODEL="${AI_MODEL:-default}"
+  elif command -v claude >/dev/null 2>&1; then
+    AI_PROVIDER="claude-code"
+    AI_MODEL="${AI_MODEL:-sonnet}"
+  elif command -v gemini >/dev/null 2>&1; then
+    AI_PROVIDER="gemini-cli"
+    AI_MODEL="${AI_MODEL:-default}"
+  elif command -v codex >/dev/null 2>&1; then
+    AI_PROVIDER="codex"
+    AI_MODEL="${AI_MODEL:-default}"
+  else
+    AI_PROVIDER="claude-code"
+    AI_MODEL="${AI_MODEL:-sonnet}"
+  fi
+else
+  AI_MODEL="${AI_MODEL:-default}"
+fi
+
 cat > "${CFG_OUT}" <<'YAML'
 schema_version: "1.0"
 
@@ -162,12 +186,18 @@ parity_score:
     dynamodb: 0.05
     latency: 0.05
 
+YAML
+
+cat >> "${CFG_OUT}" <<YAML
 ai:
-  provider: "claude-code"
-  model: "sonnet"
+  provider: "${AI_PROVIDER}"
+  model: "${AI_MODEL}"
   timeout_seconds: 180
   max_healing_attempts: 3
   heal_infra_errors: true
+YAML
+
+cat >> "${CFG_OUT}" <<'YAML'
 
 security:
   allowed_paths:
@@ -204,4 +234,4 @@ server:
 YAML
 
 echo "Demo workspace ready at ${DEMO_DIR}"
-echo "Demo config written to ${CFG_OUT}"
+echo "Demo config written to ${CFG_OUT} (ai.provider=${AI_PROVIDER}, ai.model=${AI_MODEL})"
