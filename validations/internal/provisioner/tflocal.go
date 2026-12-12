@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -17,6 +18,9 @@ import (
 )
 
 const dockerTerraformImage = "hashicorp/terraform:1.9"
+
+// tfPluginInitMu serializes only containerized `terraform init` against the shared host plugin cache.
+var tfPluginInitMu sync.Mutex
 
 // InfraError indicates a Docker, LocalStack, or Terraform/tflocal provisioning failure.
 type InfraError struct {
@@ -147,7 +151,7 @@ func ApplyTerraformWithNetwork(
 		_ = emitter.EmitProgress("tflocal_apply", "Initializing and applying Terraform manifests against LocalStack", 40)
 	}
 
-	if _, err := runner.exec(ctx, workDir, env, 180*time.Second, "init", "-input=false", "-no-color"); err != nil {
+	if err := runner.initWithCacheLock(ctx, workDir, env); err != nil {
 		return nil, &InfraError{Stage: "tflocal_init", Message: "terraform init failed", Cause: err}
 	}
 	if _, err := runner.exec(ctx, workDir, env, 45*time.Second, "validate", "-no-color"); err != nil {
@@ -217,6 +221,15 @@ func resolveTerraformRunner(dockerNetworkName string) (*terraformRunner, error) 
 		}, nil
 	}
 	return nil, fmt.Errorf("missing tflocal, terraform, and docker in PATH")
+}
+
+func (r *terraformRunner) initWithCacheLock(ctx context.Context, workDir string, env []string) error {
+	if r.mode == tfModeDocker {
+		tfPluginInitMu.Lock()
+		defer tfPluginInitMu.Unlock()
+	}
+	_, err := r.exec(ctx, workDir, env, 180*time.Second, "init", "-input=false", "-no-color")
+	return err
 }
 
 func (r *terraformRunner) exec(ctx context.Context, workDir string, env []string, timeout time.Duration, tfArgs ...string) ([]byte, error) {

@@ -92,59 +92,80 @@ func Provision(ctx context.Context, opts ProvisionOptions) (*TwinEnvironment, er
 
 	limits := cfg.Infrastructure.ContainerLimits
 
-	// 1. Legacy PostgreSQL
+	// 1 & 2. Legacy and Target PostgreSQL (+ migrations, seeds, and legacy extra containers) in parallel
 	emitStage(opts.Emitter, "twin_postgres", "Starting isolated PostgreSQL containers for legacy and target", 25)
-	legPG, legPGHostDSN, legPGInternalDSN, err := startPostgresContainer(ctx, opts.RunID, "legacy", cfg.Legacy.Database, legacyNet, limits)
-	if err != nil {
-		return nil, &InfraError{Stage: "legacy_postgres", Message: "start legacy postgres", Cause: err}
+
+	var (
+		legPGHostDSN, legPGInternalDSN string
+		tgtPGHostDSN, tgtPGInternalDSN string
+		legExtraEnv                    = make(map[string]string)
+	)
+	{
+		var (
+			wg             sync.WaitGroup
+			legErr, tgtErr error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			legPG, hostDSN, intDSN, err := startPostgresContainer(ctx, opts.RunID, "legacy", cfg.Legacy.Database, legacyNet, limits)
+			if err != nil {
+				legErr = &InfraError{Stage: "legacy_postgres", Message: "start legacy postgres", Cause: err}
+				return
+			}
+			env.addContainer(legPG)
+			legPGHostDSN = hostDSN
+			legPGInternalDSN = intDSN
+
+			if err := ApplySQLDir(ctx, hostDSN, opts.BaseDir, cfg.Legacy.Database.MigrationsDir); err != nil {
+				legErr = &InfraError{Stage: "legacy_migrations", Message: "apply legacy SQL migrations", Cause: err}
+				return
+			}
+			if err := ApplySQLFiles(ctx, hostDSN, opts.BaseDir, cfg.Validation.SeedSQL); err != nil {
+				legErr = &InfraError{Stage: "legacy_seed", Message: "apply legacy SQL seed", Cause: err}
+				return
+			}
+			for _, ec := range cfg.Legacy.ExtraContainers {
+				c, internalURL, err := startExtraContainer(ctx, opts.RunID, ec, legacyNet, limits)
+				if err != nil {
+					legErr = &InfraError{Stage: "legacy_extra_" + ec.Name, Message: "start legacy extra container", Cause: err}
+					return
+				}
+				env.addContainer(c)
+				if ec.EnvURLVar != "" {
+					legExtraEnv[ec.EnvURLVar] = internalURL
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			tgtPG, hostDSN, intDSN, err := startPostgresContainer(ctx, opts.RunID, "target", cfg.Target.Database, targetNet, limits)
+			if err != nil {
+				tgtErr = &InfraError{Stage: "target_postgres", Message: "start target postgres", Cause: err}
+				return
+			}
+			env.addContainer(tgtPG)
+			tgtPGHostDSN = hostDSN
+			tgtPGInternalDSN = intDSN
+
+			if err := ApplySQLDir(ctx, hostDSN, opts.BaseDir, cfg.Target.Database.MigrationsDir); err != nil {
+				tgtErr = &InfraError{Stage: "target_migrations", Message: "apply target SQL migrations", Cause: err}
+				return
+			}
+			if err := ApplySQLFiles(ctx, hostDSN, opts.BaseDir, cfg.Validation.SeedSQL); err != nil {
+				tgtErr = &InfraError{Stage: "target_seed", Message: "apply target SQL seed", Cause: err}
+				return
+			}
+		}()
+		wg.Wait()
+		if err := errors.Join(legErr, tgtErr); err != nil {
+			return nil, err
+		}
 	}
-	env.containers = append(env.containers, legPG)
 	env.LegacyPostgresDSN = legPGHostDSN
-
-	if err := ApplySQLDir(ctx, legPGHostDSN, opts.BaseDir, cfg.Legacy.Database.MigrationsDir); err != nil {
-		return nil, &InfraError{Stage: "legacy_migrations", Message: "apply legacy SQL migrations", Cause: err}
-	}
-	if err := ApplySQLFiles(ctx, legPGHostDSN, opts.BaseDir, cfg.Validation.SeedSQL); err != nil {
-		return nil, &InfraError{Stage: "legacy_seed", Message: "apply legacy SQL seed", Cause: err}
-	}
-
-	// 2. Target PostgreSQL
-	tgtPG, tgtPGHostDSN, tgtPGInternalDSN, err := startPostgresContainer(ctx, opts.RunID, "target", cfg.Target.Database, targetNet, limits)
-	if err != nil {
-		return nil, &InfraError{Stage: "target_postgres", Message: "start target postgres", Cause: err}
-	}
-	env.containers = append(env.containers, tgtPG)
 	env.TargetPostgresDSN = tgtPGHostDSN
 
-	tgtMigDir := cfg.Target.Database.MigrationsDir
-	tgtMigBase := opts.BaseDir
-	if opts.TargetDir != "" && !filepath.IsAbs(tgtMigDir) {
-		// Prefer migrations inside target worktree if present.
-		if _, statErr := filepath.Abs(filepath.Join(opts.TargetDir, tgtMigDir)); statErr == nil {
-			tgtMigBase = opts.BaseDir
-		}
-	}
-	if err := ApplySQLDir(ctx, tgtPGHostDSN, tgtMigBase, tgtMigDir); err != nil {
-		return nil, &InfraError{Stage: "target_migrations", Message: "apply target SQL migrations", Cause: err}
-	}
-	if err := ApplySQLFiles(ctx, tgtPGHostDSN, opts.BaseDir, cfg.Validation.SeedSQL); err != nil {
-		return nil, &InfraError{Stage: "target_seed", Message: "apply target SQL seed", Cause: err}
-	}
-
-	// 3. Optional Legacy Extra Containers (e.g., RabbitMQ / Redis)
-	legExtraEnv := make(map[string]string)
-	for _, ec := range cfg.Legacy.ExtraContainers {
-		c, internalURL, err := startExtraContainer(ctx, opts.RunID, ec, legacyNet, limits)
-		if err != nil {
-			return nil, &InfraError{Stage: "legacy_extra_" + ec.Name, Message: "start legacy extra container", Cause: err}
-		}
-		env.containers = append(env.containers, c)
-		if ec.EnvURLVar != "" {
-			legExtraEnv[ec.EnvURLVar] = internalURL
-		}
-	}
-
-	// 4. LocalStack Community + Terraform IaC on Legacy & Target Networks
+	// 4. LocalStack Community + Terraform IaC on Legacy & Target Networks in parallel
 	legTFMappedEnv := make(map[string]string)
 	tgtTFMappedEnv := make(map[string]string)
 	lsRegion := cfg.Infrastructure.LocalStack.Region
@@ -153,38 +174,67 @@ func Provision(ctx context.Context, opts ProvisionOptions) (*TwinEnvironment, er
 	}
 	if cfg.Infrastructure.LocalStack.Enabled != nil && *cfg.Infrastructure.LocalStack.Enabled {
 		emitStage(opts.Emitter, "localstack_boot", "Starting isolated LocalStack Community containers for legacy and target", 35)
-		legLS, legLSHostURL, err := startLocalStackContainer(ctx, opts.RunID, "legacy", "legacy-localstack", cfg.Infrastructure.LocalStack, legacyNet, limits)
-		if err != nil {
-			return nil, &InfraError{Stage: "legacy_localstack", Message: "start legacy LocalStack container", Cause: err}
+		var (
+			wg             sync.WaitGroup
+			legErr, tgtErr error
+			legLSHostURL   string
+			tgtLSHostURL   string
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			c, u, err := startLocalStackContainer(ctx, opts.RunID, "legacy", "legacy-localstack", cfg.Infrastructure.LocalStack, legacyNet, limits)
+			if err != nil {
+				legErr = &InfraError{Stage: "legacy_localstack", Message: "start legacy LocalStack container", Cause: err}
+				return
+			}
+			env.addContainer(c)
+			legLSHostURL = u
+		}()
+		go func() {
+			defer wg.Done()
+			c, u, err := startLocalStackContainer(ctx, opts.RunID, "infra", "target-localstack", cfg.Infrastructure.LocalStack, targetNet, limits)
+			if err != nil {
+				tgtErr = &InfraError{Stage: "localstack", Message: "start target LocalStack container", Cause: err}
+				return
+			}
+			env.addContainer(c)
+			tgtLSHostURL = u
+		}()
+		wg.Wait()
+		if err := errors.Join(legErr, tgtErr); err != nil {
+			return nil, err
 		}
-		env.containers = append(env.containers, legLS)
 		env.LegacyLocalStackURL = legLSHostURL
-
-		tgtLS, tgtLSHostURL, err := startLocalStackContainer(ctx, opts.RunID, "infra", "target-localstack", cfg.Infrastructure.LocalStack, targetNet, limits)
-		if err != nil {
-			return nil, &InfraError{Stage: "localstack", Message: "start target LocalStack container", Cause: err}
-		}
-		env.containers = append(env.containers, tgtLS)
 		env.LocalStackURL = tgtLSHostURL
 
 		if cfg.Target.Terraform.Enabled {
-			tgtTFRes, err := ApplyTerraformWithNetwork(ctx, cfg.Target.Terraform, opts.BaseDir, tgtLSHostURL, "target-localstack", targetNet.Name, lsRegion, opts.Emitter)
-			if err != nil {
+			var (
+				tfWG           sync.WaitGroup
+				tgtRes, legRes *TerraformResult
+				tgtErr, legErr error
+			)
+			tfWG.Add(2)
+			go func() {
+				defer tfWG.Done()
+				tgtRes, tgtErr = ApplyTerraformWithNetwork(ctx, cfg.Target.Terraform, opts.BaseDir, tgtLSHostURL, "target-localstack", targetNet.Name, lsRegion, opts.Emitter)
+			}()
+			go func() {
+				defer tfWG.Done()
+				legRes, legErr = ApplyTerraformWithNetwork(ctx, cfg.Target.Terraform, opts.BaseDir, legLSHostURL, "legacy-localstack", legacyNet.Name, lsRegion, nil)
+			}()
+			tfWG.Wait()
+			if err := errors.Join(tgtErr, legErr); err != nil {
 				return nil, err
 			}
-			env.TFLocalApplied = tgtTFRes.Applied
-			env.TFLocalResourcesCount = tgtTFRes.ResourcesCount
-			maps.Copy(tgtTFMappedEnv, tgtTFRes.MappedEnvVars)
-
-			legTFRes, err := ApplyTerraformWithNetwork(ctx, cfg.Target.Terraform, opts.BaseDir, legLSHostURL, "legacy-localstack", legacyNet.Name, lsRegion, nil)
-			if err != nil {
-				return nil, err
-			}
-			maps.Copy(legTFMappedEnv, legTFRes.MappedEnvVars)
+			env.TFLocalApplied = tgtRes.Applied
+			env.TFLocalResourcesCount = tgtRes.ResourcesCount
+			maps.Copy(tgtTFMappedEnv, tgtRes.MappedEnvVars)
+			maps.Copy(legTFMappedEnv, legRes.MappedEnvVars)
 		}
 	}
 
-	// 5. Legacy Application Container
+	// 5 & 6. Legacy and Target Application Containers built and started in parallel
 	emitStage(opts.Emitter, "twin_boot", "Building and starting legacy and target application containers", 60)
 	legacyRoot := resolveDir(opts.BaseDir, cfg.Legacy.RepoPath)
 	legEnv := maps.Clone(cfg.Legacy.Env)
@@ -205,27 +255,6 @@ func Provision(ctx context.Context, opts ProvisionOptions) (*TwinEnvironment, er
 		legEnv["AWS_ENDPOINT_URL"] = "http://legacy-localstack:4566"
 	}
 
-	legApp, legURL, err := startAppContainer(ctx, appContainerSpec{
-		RunID:        opts.RunID,
-		Role:         "legacy",
-		NameAlias:    "legacy-app",
-		RepoDir:      legacyRoot,
-		ContextDir:   cfg.Legacy.ContextDir,
-		Dockerfile:   cfg.Legacy.Dockerfile,
-		InternalPort: cfg.Legacy.InternalPort,
-		Healthcheck:  cfg.Legacy.Healthcheck,
-		Env:          legEnv,
-		Network:      legacyNet,
-		Limits:       limits,
-	})
-	if err != nil {
-		return nil, &InfraError{Stage: "legacy_app", Message: "start legacy app container", Cause: err}
-	}
-	env.containers = append(env.containers, legApp)
-	env.legacyApp = legApp
-	env.LegacyURL = legURL
-
-	// 6. Target Application Container (built from isolated worktree when provided)
 	targetRoot := opts.TargetDir
 	if strings.TrimSpace(targetRoot) == "" {
 		targetRoot = resolveDir(opts.BaseDir, cfg.Target.RepoPath)
@@ -248,29 +277,80 @@ func Provision(ctx context.Context, opts ProvisionOptions) (*TwinEnvironment, er
 		tgtEnv["AWS_ENDPOINT_URL"] = "http://target-localstack:4566"
 	}
 
-	tgtApp, tgtURL, err := startAppContainer(ctx, appContainerSpec{
-		RunID:        opts.RunID,
-		Role:         "target",
-		NameAlias:    "target-app",
-		RepoDir:      targetRoot,
-		ContextDir:   cfg.Target.ContextDir,
-		Dockerfile:   cfg.Target.Dockerfile,
-		InternalPort: cfg.Target.InternalPort,
-		Healthcheck:  cfg.Target.Healthcheck,
-		Env:          tgtEnv,
-		Network:      targetNet,
-		Limits:       limits,
-	})
-	if err != nil {
-		return nil, &InfraError{Stage: "target_app", Message: "start target app container", Cause: err}
+	{
+		var (
+			wg             sync.WaitGroup
+			legErr, tgtErr error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			legApp, legURL, err := startAppContainer(ctx, appContainerSpec{
+				RunID:        opts.RunID,
+				Role:         "legacy",
+				NameAlias:    "legacy-app",
+				RepoDir:      legacyRoot,
+				ContextDir:   cfg.Legacy.ContextDir,
+				Dockerfile:   cfg.Legacy.Dockerfile,
+				InternalPort: cfg.Legacy.InternalPort,
+				Healthcheck:  cfg.Legacy.Healthcheck,
+				Env:          legEnv,
+				Network:      legacyNet,
+				Limits:       limits,
+			})
+			if err != nil {
+				legErr = &InfraError{Stage: "legacy_app", Message: "start legacy app container", Cause: err}
+				return
+			}
+			env.addContainer(legApp)
+			env.mu.Lock()
+			env.legacyApp = legApp
+			env.LegacyURL = legURL
+			env.mu.Unlock()
+		}()
+		go func() {
+			defer wg.Done()
+			tgtApp, tgtURL, err := startAppContainer(ctx, appContainerSpec{
+				RunID:        opts.RunID,
+				Role:         "target",
+				NameAlias:    "target-app",
+				RepoDir:      targetRoot,
+				ContextDir:   cfg.Target.ContextDir,
+				Dockerfile:   cfg.Target.Dockerfile,
+				InternalPort: cfg.Target.InternalPort,
+				Healthcheck:  cfg.Target.Healthcheck,
+				Env:          tgtEnv,
+				Network:      targetNet,
+				Limits:       limits,
+			})
+			if err != nil {
+				tgtErr = &InfraError{Stage: "target_app", Message: "start target app container", Cause: err}
+				return
+			}
+			env.addContainer(tgtApp)
+			env.mu.Lock()
+			env.targetApp = tgtApp
+			env.TargetURL = tgtURL
+			env.mu.Unlock()
+		}()
+		wg.Wait()
+		if err := errors.Join(legErr, tgtErr); err != nil {
+			return nil, err
+		}
 	}
-	env.containers = append(env.containers, tgtApp)
-	env.targetApp = tgtApp
-	env.TargetURL = tgtURL
 
 	emitStage(opts.Emitter, "twin_boot", "Legacy and target twins are healthy and isolated", 70)
 	success = true
 	return env, nil
+}
+
+func (e *TwinEnvironment) addContainer(c testcontainers.Container) {
+	if e == nil || c == nil {
+		return
+	}
+	e.mu.Lock()
+	e.containers = append(e.containers, c)
+	e.mu.Unlock()
 }
 
 // LogsTail returns the last N log lines for legacy and target app containers.
