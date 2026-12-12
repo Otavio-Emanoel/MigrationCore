@@ -2,12 +2,15 @@ package provisioner
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -19,7 +22,7 @@ import (
 
 const dockerTerraformImage = "hashicorp/terraform:1.9"
 
-// tfPluginInitMu serializes only containerized `terraform init` against the shared host plugin cache.
+// tfPluginInitMu serializes only containerized `terraform init` and bundle population.
 var tfPluginInitMu sync.Mutex
 
 // InfraError indicates a Docker, LocalStack, or Terraform/tflocal provisioning failure.
@@ -57,11 +60,11 @@ const (
 )
 
 type terraformRunner struct {
-	mode          terraformMode
-	bin           string
-	dockerNetwork string
-	pluginCache   string
-	selinux       bool
+	mode           terraformMode
+	bin            string
+	dockerNetwork  string
+	bundleCacheDir string
+	selinux        bool
 }
 
 // ApplyTerraform copies tfCfg.Dir into an isolated temporary workspace, provisions resources against
@@ -209,27 +212,102 @@ func resolveTerraformRunner(dockerNetworkName string) (*terraformRunner, error) 
 		return &terraformRunner{mode: tfModeTerraform, bin: p}, nil
 	}
 	if p, err := exec.LookPath("docker"); err == nil {
-		cacheDir := filepath.Join(os.TempDir(), "mc-tf-plugin-cache")
-		_ = os.MkdirAll(cacheDir, 0o777)
-		_ = os.Chmod(cacheDir, 0o777)
+		bundleDir := filepath.Join(os.TempDir(), "mc-tf-bundles")
+		_ = os.MkdirAll(bundleDir, 0o755)
 		return &terraformRunner{
-			mode:          tfModeDocker,
-			bin:           p,
-			dockerNetwork: dockerNetworkName,
-			pluginCache:   cacheDir,
-			selinux:       isSELinuxEnforcing(),
+			mode:           tfModeDocker,
+			bin:            p,
+			dockerNetwork:  dockerNetworkName,
+			bundleCacheDir: bundleDir,
+			selinux:        isSELinuxEnforcing(),
 		}, nil
 	}
 	return nil, fmt.Errorf("missing tflocal, terraform, and docker in PATH")
 }
 
 func (r *terraformRunner) initWithCacheLock(ctx context.Context, workDir string, env []string) error {
-	if r.mode == tfModeDocker {
-		tfPluginInitMu.Lock()
-		defer tfPluginInitMu.Unlock()
+	if r.mode != tfModeDocker {
+		_, err := r.exec(ctx, workDir, env, 180*time.Second, "init", "-input=false", "-no-color")
+		return err
 	}
-	_, err := r.exec(ctx, workDir, env, 180*time.Second, "init", "-input=false", "-no-color")
-	return err
+
+	tfPluginInitMu.Lock()
+	defer tfPluginInitMu.Unlock()
+
+	digest, err := computeTFDigest(workDir)
+	if err != nil {
+		_, initErr := r.exec(ctx, workDir, env, 180*time.Second, "init", "-input=false", "-no-color")
+		return initErr
+	}
+
+	bundleDir := filepath.Join(r.bundleCacheDir, digest)
+	readyPath := filepath.Join(bundleDir, ".ready")
+	if _, statErr := os.Stat(readyPath); statErr != nil {
+		stagingDir, err := os.MkdirTemp(r.bundleCacheDir, ".staging-*")
+		if err != nil {
+			return err
+		}
+		defer func() { _ = os.RemoveAll(stagingDir) }()
+
+		if err := copyDirContents(workDir, stagingDir); err != nil {
+			return err
+		}
+		if _, err := r.exec(ctx, stagingDir, env, 180*time.Second, "init", "-input=false", "-no-color"); err != nil {
+			return err
+		}
+
+		bundleStage, err := os.MkdirTemp(r.bundleCacheDir, ".bundle-*")
+		if err != nil {
+			return err
+		}
+		promoted := false
+		defer func() {
+			if !promoted {
+				_ = os.RemoveAll(bundleStage)
+			}
+		}()
+
+		stageTF := filepath.Join(stagingDir, ".terraform")
+		bundleTF := filepath.Join(bundleStage, ".terraform")
+		if err := os.Rename(stageTF, bundleTF); err != nil {
+			if err := copyDirPreserveMode(stageTF, bundleTF); err != nil {
+				return err
+			}
+		}
+
+		stageLock := filepath.Join(stagingDir, ".terraform.lock.hcl")
+		if lockInfo, err := os.Stat(stageLock); err == nil {
+			bundleLock := filepath.Join(bundleStage, ".terraform.lock.hcl")
+			if err := os.Rename(stageLock, bundleLock); err != nil {
+				if err := copyFilePreserveMode(stageLock, bundleLock, lockInfo.Mode().Perm()); err != nil {
+					return err
+				}
+			}
+		}
+
+		if err := os.WriteFile(filepath.Join(bundleStage, ".ready"), []byte("ok\n"), 0o644); err != nil {
+			return err
+		}
+
+		if err := os.Rename(bundleStage, bundleDir); err != nil {
+			if _, checkErr := os.Stat(readyPath); checkErr != nil {
+				return err
+			}
+		} else {
+			promoted = true
+		}
+	}
+
+	if err := copyDirPreserveMode(filepath.Join(bundleDir, ".terraform"), filepath.Join(workDir, ".terraform")); err != nil {
+		return err
+	}
+	bundleLock := filepath.Join(bundleDir, ".terraform.lock.hcl")
+	if info, err := os.Stat(bundleLock); err == nil {
+		if err := copyFilePreserveMode(bundleLock, filepath.Join(workDir, ".terraform.lock.hcl"), info.Mode().Perm()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *terraformRunner) exec(ctx context.Context, workDir string, env []string, timeout time.Duration, tfArgs ...string) ([]byte, error) {
@@ -238,10 +316,8 @@ func (r *terraformRunner) exec(ctx context.Context, workDir string, env []string
 	}
 
 	wsMount := workDir + ":/workspace"
-	cacheMount := r.pluginCache + ":/plugin-cache"
 	if r.selinux {
 		wsMount += ":Z"
-		cacheMount += ":z"
 	}
 
 	netMode := "host"
@@ -251,12 +327,12 @@ func (r *terraformRunner) exec(ctx context.Context, workDir string, env []string
 
 	dockerArgs := []string{
 		"run", "--rm",
+		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 		"--label", "mc.managed=true",
 		"--network", netMode,
 		"-v", wsMount,
-		"-v", cacheMount,
 		"-w", "/workspace",
-		"-e", "TF_PLUGIN_CACHE_DIR=/plugin-cache",
+		"-e", "HOME=/tmp",
 	}
 	for _, entry := range env {
 		if strings.HasPrefix(entry, "AWS_") || strings.HasPrefix(entry, "TF_") {
@@ -407,4 +483,116 @@ func copyDirContents(src, dst string) error {
 		_, err = io.Copy(out, in)
 		return err
 	})
+}
+
+// computeTFDigest hashes all Terraform configuration and lock files in dir, excluding generated
+// overrides and local state, so twins sharing identical provider declarations reuse one bundle.
+func computeTFDigest(dir string) (string, error) {
+	var files []string
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == ".terraform" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		base := d.Name()
+		if base == "_mc_localstack_override.tf" || strings.HasPrefix(base, "terraform.tfstate") {
+			return nil
+		}
+		if strings.HasSuffix(base, ".tf") || strings.HasSuffix(base, ".tf.json") || base == ".terraform.lock.hcl" {
+			files = append(files, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	sort.Strings(files)
+
+	h := sha256.New()
+	for _, rel := range files {
+		raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+		if err != nil {
+			return "", err
+		}
+		_, _ = h.Write([]byte(rel))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(raw)
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func copyDirPreserveMode(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			linkTarget, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			_ = os.Remove(target)
+			return os.Symlink(linkTarget, target)
+		}
+		if d.IsDir() {
+			mode := info.Mode().Perm()
+			if mode == 0 {
+				mode = 0o755
+			}
+			return os.MkdirAll(target, mode)
+		}
+		return copyFilePreserveMode(path, target, info.Mode().Perm())
+	})
+}
+
+func copyFilePreserveMode(src, dst string, mode os.FileMode) error {
+	if mode == 0 {
+		mode = 0o644
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(dst, mode)
 }

@@ -124,3 +124,75 @@ esac
 		t.Error("source terraform directory was mutated with terraform.tfstate")
 	}
 }
+
+func TestComputeTFDigestIgnoresOverridesAndState(t *testing.T) {
+	t.Parallel()
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+
+	versionsTF := `terraform { required_providers { aws = { source = "hashicorp/aws", version = "~> 5.70" } } }`
+	for _, d := range []string{dirA, dirB} {
+		if err := os.WriteFile(filepath.Join(d, "versions.tf"), []byte(versionsTF), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dirA, "_mc_localstack_override.tf"), []byte(`endpoints = "http://legacy:4566"`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirB, "_mc_localstack_override.tf"), []byte(`endpoints = "http://target:4566"`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirB, "terraform.tfstate"), []byte(`{"version":4}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	digestA, err := computeTFDigest(dirA)
+	if err != nil {
+		t.Fatalf("computeTFDigest(dirA) failed: %v", err)
+	}
+	digestB, err := computeTFDigest(dirB)
+	if err != nil {
+		t.Fatalf("computeTFDigest(dirB) failed: %v", err)
+	}
+	if digestA == "" || digestA != digestB {
+		t.Fatalf("expected identical digests ignoring overrides/state, got A=%q B=%q", digestA, digestB)
+	}
+
+	if err := os.WriteFile(filepath.Join(dirB, "versions.tf"), []byte(versionsTF+" "), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	digestChanged, err := computeTFDigest(dirB)
+	if err != nil {
+		t.Fatalf("computeTFDigest(dirB changed) failed: %v", err)
+	}
+	if digestChanged == digestA {
+		t.Fatalf("expected digest to change when versions.tf changes")
+	}
+}
+
+func TestCopyDirPreserveModeExecutable(t *testing.T) {
+	t.Parallel()
+	src := filepath.Join(t.TempDir(), ".terraform")
+	dst := filepath.Join(t.TempDir(), ".terraform")
+
+	binRel := filepath.Join("providers", "registry.terraform.io", "hashicorp", "aws", "5.70.0", "linux_amd64", "terraform-provider-aws")
+	binSrc := filepath.Join(src, binRel)
+	if err := os.MkdirAll(filepath.Dir(binSrc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binSrc, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := copyDirPreserveMode(src, dst); err != nil {
+		t.Fatalf("copyDirPreserveMode failed: %v", err)
+	}
+
+	info, err := os.Stat(filepath.Join(dst, binRel))
+	if err != nil {
+		t.Fatalf("stat copied provider binary: %v", err)
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("expected executable bit preserved on copied binary, got mode %v", info.Mode().Perm())
+	}
+}
