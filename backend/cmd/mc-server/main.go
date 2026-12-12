@@ -95,6 +95,17 @@ func run(args []string) int {
 		return ipc.ExitOK
 	}
 
+	if recovered, recErr := st.RecoverInterruptedRuns(ctx, "mc-server restarted before run completed"); recErr != nil {
+		fmt.Fprintf(os.Stderr, "startup run recovery warning: %v\n", recErr)
+	} else if recovered > 0 {
+		fmt.Printf("mc-server recovered %d interrupted run(s) as FAILED (SERVER_RESTARTED)\n", recovered)
+	}
+	if rmContainers, rmNetworks, sweepErr := api.CleanupOrphanedDockerResources(ctx); sweepErr != nil {
+		fmt.Fprintf(os.Stderr, "docker orphan sweep warning: %v\n", sweepErr)
+	} else if rmContainers > 0 || rmNetworks > 0 {
+		fmt.Printf("mc-server swept %d orphan container(s) and %d orphan network(s)\n", rmContainers, rmNetworks)
+	}
+
 	apiSrv := api.NewServer(api.ServerOptions{
 		Store:           st,
 		Config:          cfg,
@@ -108,6 +119,7 @@ func run(args []string) int {
 		ValidatorBinary: *validatorBin,
 		Version:         serverVersion,
 	})
+	_ = apiSrv.PruneRetention(ctx)
 
 	addr := net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port))
 	httpServer := &http.Server{

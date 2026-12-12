@@ -3,9 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // CreateRun inserts a new run row in SQLite.
@@ -301,6 +303,177 @@ func (s *Store) ListTransitions(ctx context.Context, runID string) ([]StateTrans
 		return nil, fmt.Errorf("iterate transitions: %w", err)
 	}
 	return out, nil
+}
+
+// RecoverInterruptedRuns marks any non-terminal runs left over from a previous server crash/restart
+// as FAILED with error_code SERVER_RESTARTED so new runs are never blocked by stale locks.
+func (s *Store) RecoverInterruptedRuns(ctx context.Context, reason string) (int, error) {
+	if strings.TrimSpace(reason) == "" {
+		reason = "mc-server restarted while run was in progress"
+	}
+
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, status, current_iteration, best_parity_score
+		FROM runs
+		WHERE status NOT IN ('VERIFIED', 'FAILED', 'CANCELLED')`)
+	if err != nil {
+		return 0, fmt.Errorf("query interrupted runs: %w", err)
+	}
+
+	type staleRun struct {
+		id        string
+		status    string
+		iteration int
+		bestScore float64
+	}
+	var stale []staleRun
+	for rows.Next() {
+		var sr staleRun
+		if err := rows.Scan(&sr.id, &sr.status, &sr.iteration, &sr.bestScore); err != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("scan interrupted run: %w", err)
+		}
+		stale = append(stale, sr)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, fmt.Errorf("iterate interrupted runs: %w", err)
+	}
+	_ = rows.Close()
+
+	if len(stale) == 0 {
+		return 0, nil
+	}
+
+	now := time.Now().UTC()
+	tsStr := formatTime(now)
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin interrupted recovery tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	recovered := 0
+	for _, sr := range stale {
+		statePayload, _ := json.Marshal(map[string]any{
+			"run_id":     sr.id,
+			"iteration":  sr.iteration,
+			"from_state": sr.status,
+			"to_state":   "FAILED",
+			"reason":     "server_restarted",
+			"ts":         tsStr,
+		})
+		finPayload, _ := json.Marshal(map[string]any{
+			"run_id":            sr.id,
+			"final_status":      "FAILED",
+			"best_parity_score": sr.bestScore,
+			"total_iterations":  sr.iteration,
+			"ts":                tsStr,
+		})
+
+		res, err := tx.ExecContext(ctx, `
+			UPDATE runs
+			SET status = 'FAILED',
+			    updated_at = ?,
+			    finished_at = COALESCE(finished_at, ?),
+			    error_code = COALESCE(error_code, 'SERVER_RESTARTED'),
+			    error_message = COALESCE(error_message, ?)
+			WHERE id = ? AND status NOT IN ('VERIFIED', 'FAILED', 'CANCELLED')`,
+			tsStr, tsStr, reason, sr.id,
+		)
+		if err != nil {
+			return 0, fmt.Errorf("recover run %s: %w", sr.id, err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			continue
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO run_state_transitions (run_id, from_state, to_state, reason, metadata_json, created_at)
+			VALUES (?, ?, 'FAILED', 'server_restarted', '{}', ?)`,
+			sr.id, sr.status, tsStr,
+		); err != nil {
+			return 0, fmt.Errorf("insert recovery transition for %s: %w", sr.id, err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO run_events (run_id, iteration_number, event_type, level, payload_json, created_at)
+			VALUES (?, ?, 'run.state_changed', 'error', ?, ?)`,
+			sr.id, sr.iteration, string(statePayload), tsStr,
+		); err != nil {
+			return 0, fmt.Errorf("insert recovery state_changed event for %s: %w", sr.id, err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO run_events (run_id, iteration_number, event_type, level, payload_json, created_at)
+			VALUES (?, ?, 'run.finished', 'error', ?, ?)`,
+			sr.id, sr.iteration, string(finPayload), tsStr,
+		); err != nil {
+			return 0, fmt.Errorf("insert recovery finished event for %s: %w", sr.id, err)
+		}
+		recovered++
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit interrupted recovery tx: %w", err)
+	}
+	return recovered, nil
+}
+
+// PruneTerminalRuns deletes the oldest terminal runs exceeding keepMax (ordered by created_at DESC)
+// and returns the deleted Run records so callers can clean up on-disk artifact directories.
+func (s *Store) PruneTerminalRuns(ctx context.Context, keepMax int) ([]Run, error) {
+	if keepMax <= 0 {
+		return nil, nil
+	}
+
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT
+			id, project_name, status, config_hash, config_snapshot_yaml,
+			legacy_path, target_path, worktree_path,
+			legacy_commit_sha, target_base_sha, target_best_sha, target_current_sha,
+			best_parity_score, current_parity_score, current_iteration, max_healing_attempts,
+			test_plan_path, error_code, error_message, created_at, updated_at, finished_at
+		FROM runs
+		WHERE status IN ('VERIFIED', 'FAILED', 'CANCELLED')
+		ORDER BY created_at DESC
+		LIMIT -1 OFFSET ?`, keepMax)
+	if err != nil {
+		return nil, fmt.Errorf("query excess terminal runs: %w", err)
+	}
+
+	var toDelete []Run
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scan pruned run: %w", err)
+		}
+		toDelete = append(toDelete, *r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("iterate pruned runs: %w", err)
+	}
+	_ = rows.Close()
+
+	if len(toDelete) == 0 {
+		return nil, nil
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin prune runs tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	for _, r := range toDelete {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM runs WHERE id = ?", r.ID); err != nil {
+			return nil, fmt.Errorf("delete pruned run %s: %w", r.ID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit prune runs tx: %w", err)
+	}
+	return toDelete, nil
 }
 
 // DeleteRun removes a run and cascades deletion to transitions, iterations, cases, healing, and events.

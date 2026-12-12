@@ -430,6 +430,7 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 			s.runsMu.Unlock()
 		}()
 		_ = runner.Execute(ctx, id)
+		_ = s.PruneRetention(context.Background())
 	}(run.ID, runCtx, runCancel, exec)
 
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -983,6 +984,84 @@ func (s *Server) handleDeleteWorktree(w http.ResponseWriter, r *http.Request) {
 		"worktree_path": removedPath,
 		"message":       "Preserved worktree cleaned up",
 	})
+}
+
+// PruneRetention enforces server.retention_max_runs by deleting oldest terminal runs
+// along with their on-disk artifact directories and any lingering worktrees.
+func (s *Server) PruneRetention(ctx context.Context) error {
+	cfg, _, _, _, _ := s.currentConfigSnapshot()
+	if cfg == nil || s.store == nil || cfg.Server.RetentionMaxRuns <= 0 {
+		return nil
+	}
+	pruned, err := s.store.PruneTerminalRuns(ctx, cfg.Server.RetentionMaxRuns)
+	if err != nil {
+		return err
+	}
+	if len(pruned) == 0 {
+		return nil
+	}
+
+	artifactsRoot := resolvePath(s.baseDir, cfg.Server.ArtifactsDir)
+	for _, r := range pruned {
+		if r.WorktreePath != "" && isExistingDir(r.WorktreePath) {
+			_ = s.sandboxForRun(&r, cfg).RemoveWorktree(context.Background(), &sandbox.Worktree{
+				RunID:   r.ID,
+				Path:    r.WorktreePath,
+				BaseSHA: r.TargetBaseSHA,
+			})
+		}
+		if artifactsRoot != "" {
+			_ = os.RemoveAll(filepath.Join(artifactsRoot, r.ID))
+		}
+	}
+	return nil
+}
+
+// CleanupOrphanedDockerResources sweeps lingering containers and networks labeled mc.managed=true
+// (for example after an unclean process termination).
+func CleanupOrphanedDockerResources(ctx context.Context) (int, int, error) {
+	dockerBin, err := exec.LookPath("docker")
+	if err != nil {
+		return 0, 0, nil
+	}
+
+	cleanCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	var removedContainers, removedNetworks int
+	cOut, cErr := exec.CommandContext(cleanCtx, dockerBin, "ps", "-aq", "--filter", "label=mc.managed=true").Output()
+	if cErr == nil {
+		var cIDs []string
+		for _, id := range strings.Fields(string(cOut)) {
+			if id != "" {
+				cIDs = append(cIDs, id)
+			}
+		}
+		if len(cIDs) > 0 {
+			args := append([]string{"rm", "-fv"}, cIDs...)
+			if _, err := exec.CommandContext(cleanCtx, dockerBin, args...).CombinedOutput(); err == nil {
+				removedContainers = len(cIDs)
+			}
+		}
+	}
+
+	nOut, nErr := exec.CommandContext(cleanCtx, dockerBin, "network", "ls", "-q", "--filter", "label=mc.managed=true").Output()
+	if nErr == nil {
+		var nIDs []string
+		for _, id := range strings.Fields(string(nOut)) {
+			if id != "" {
+				nIDs = append(nIDs, id)
+			}
+		}
+		if len(nIDs) > 0 {
+			args := append([]string{"network", "rm"}, nIDs...)
+			if _, err := exec.CommandContext(cleanCtx, dockerBin, args...).CombinedOutput(); err == nil {
+				removedNetworks = len(nIDs)
+			}
+		}
+	}
+
+	return removedContainers, removedNetworks, nil
 }
 
 func (s *Server) sandboxForRun(run *store.Run, cfg *config.Config) *sandbox.Manager {

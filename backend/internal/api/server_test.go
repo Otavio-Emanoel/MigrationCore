@@ -657,6 +657,54 @@ func TestExportPatchBranchAndDeleteWorktree(t *testing.T) {
 	}
 }
 
+func TestRetentionPruningDeletesOldestTerminalRunsAndArtifacts(t *testing.T) {
+	srv, st, tmp := setupTestServer(t, nil)
+	ctx := context.Background()
+
+	// Lower retention limit in active config to 1 for test.
+	srv.cfgMu.Lock()
+	srv.cfg.Server.RetentionMaxRuns = 1
+	srv.cfgMu.Unlock()
+
+	base := time.Now().UTC().Add(-5 * time.Minute)
+	oldID := "0194f1a2-0000-7000-8000-000000000010"
+	newID := "0194f1a2-0000-7000-8000-000000000020"
+
+	for idx, id := range []string{oldID, newID} {
+		created := base.Add(time.Duration(idx) * time.Minute)
+		fin := created.Add(5 * time.Second)
+		if err := st.CreateRun(ctx, store.Run{
+			ID: id, ProjectName: "orders-migration-test", Status: "VERIFIED", ConfigHash: "sha256:x",
+			ConfigSnapshotYAML: "schema_version: \"1.0\"", LegacyPath: "./legacy", TargetPath: "./target",
+			BestParityScore: 100, CurrentParityScore: 100, CurrentIteration: 1, MaxHealingAttempts: 3,
+			CreatedAt: created, UpdatedAt: created, FinishedAt: &fin,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(tmp, "artifacts", id)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "test.json"), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := srv.PruneRetention(ctx); err != nil {
+		t.Fatalf("PruneRetention failed: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(tmp, "artifacts", oldID)); !os.IsNotExist(err) {
+		t.Errorf("expected old run artifact dir removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "artifacts", newID)); err != nil {
+		t.Errorf("expected newest run artifact dir kept, stat err=%v", err)
+	}
+	if _, err := st.GetRun(ctx, newID); err != nil {
+		t.Errorf("expected newest run kept in SQLite, err=%v", err)
+	}
+}
+
 func runGitCmd(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)

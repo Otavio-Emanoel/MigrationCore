@@ -339,3 +339,71 @@ func TestStoreCheckConstraintsEnforced(t *testing.T) {
 		t.Fatal("expected CHECK constraint error for invalid run_events level")
 	}
 }
+
+func TestRecoverInterruptedRunsAndPruneTerminalRuns(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := openMemoryStore(t)
+
+	baseTime := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Millisecond)
+	mkRun := func(id, status string, offset time.Duration) Run {
+		r := makeSampleRun(id)
+		r.Status = status
+		r.CreatedAt = baseTime.Add(offset)
+		r.UpdatedAt = r.CreatedAt
+		if status == "VERIFIED" || status == "FAILED" || status == "CANCELLED" {
+			fin := r.CreatedAt.Add(10 * time.Second)
+			r.FinishedAt = &fin
+		}
+		return r
+	}
+
+	// Create 1 active (VALIDATING) run and 3 terminal runs.
+	for _, r := range []Run{
+		mkRun("run-active", "VALIDATING", 4*time.Minute),
+		mkRun("run-old-1", "VERIFIED", 1*time.Minute),
+		mkRun("run-old-2", "FAILED", 2*time.Minute),
+		mkRun("run-new-3", "CANCELLED", 3*time.Minute),
+	} {
+		if err := st.CreateRun(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	recovered, err := st.RecoverInterruptedRuns(ctx, "unclean shutdown")
+	if err != nil {
+		t.Fatalf("RecoverInterruptedRuns failed: %v", err)
+	}
+	if recovered != 1 {
+		t.Fatalf("recovered = %d, want 1", recovered)
+	}
+
+	gotActive, err := st.GetRun(ctx, "run-active")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotActive.Status != "FAILED" || gotActive.ErrorCode != "SERVER_RESTARTED" || gotActive.FinishedAt == nil {
+		t.Fatalf("unexpected recovered run state: %+v", gotActive)
+	}
+
+	active, _, err := st.HasActiveRun(ctx, "orders-service-migration")
+	if err != nil || active {
+		t.Fatalf("expected HasActiveRun=false after recovery, got active=%v err=%v", active, err)
+	}
+
+	// Now all 4 runs are terminal. Keep max 2 -> should prune the 2 oldest (run-old-1, run-old-2).
+	pruned, err := st.PruneTerminalRuns(ctx, 2)
+	if err != nil {
+		t.Fatalf("PruneTerminalRuns failed: %v", err)
+	}
+	if len(pruned) != 2 {
+		t.Fatalf("pruned %d runs, want 2", len(pruned))
+	}
+	if pruned[0].ID != "run-old-2" && pruned[1].ID != "run-old-1" {
+		t.Fatalf("unexpected pruned IDs: %+v", []string{pruned[0].ID, pruned[1].ID})
+	}
+	_, total, err := st.ListRuns(ctx, ListRunsFilter{Limit: 10})
+	if err != nil || total != 2 {
+		t.Fatalf("expected 2 remaining runs after prune, got total=%d err=%v", total, err)
+	}
+}
