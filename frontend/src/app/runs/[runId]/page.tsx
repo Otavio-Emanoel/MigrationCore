@@ -111,11 +111,13 @@ export default function RunBreakdownPage() {
   const [onlyFailed, setOnlyFailed] = useState(false);
   const [logFilter, setLogFilter] = useState<LogFilter>("all");
   const [showTransitions, setShowTransitions] = useState(false);
+  const [showInfraLogs, setShowInfraLogs] = useState(false);
   const [autoScrollLogs, setAutoScrollLogs] = useState(true);
   const [aborting, setAborting] = useState(false);
   const [loading, setLoading] = useState(true);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
+  const selectedIterRef = useRef<number>(0);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
 
   const fetchRunAndReport = useCallback(
@@ -134,9 +136,10 @@ export default function RunBreakdownPage() {
           detail.iterations.length > 0
             ? detail.iterations[detail.iterations.length - 1]!.iteration_number
             : 0;
-        const targetIter = explicitIter ?? (selectedIter || latestIter);
+        const targetIter = explicitIter ?? (selectedIterRef.current || latestIter);
 
         if (targetIter > 0) {
+          selectedIterRef.current = targetIter;
           setSelectedIter(targetIter);
           try {
             const rep = await getIterationReport(runId, targetIter);
@@ -154,7 +157,7 @@ export default function RunBreakdownPage() {
         setLoading(false);
       }
     },
-    [runId, selectedIter],
+    [runId],
   );
 
   useEffect(() => {
@@ -187,6 +190,7 @@ export default function RunBreakdownPage() {
   }, [events, autoScrollLogs]);
 
   const handleSelectIteration = async (iterNum: number) => {
+    selectedIterRef.current = iterNum;
     setSelectedIter(iterNum);
     try {
       const rep = await getIterationReport(runId, iterNum);
@@ -361,6 +365,68 @@ export default function RunBreakdownPage() {
             </section>
           )}
 
+          {report && (
+            <section className="rounded-xl border border-slate-800 bg-slate-900/75 overflow-hidden">
+              <div className="px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <h2 className="font-semibold uppercase tracking-wider text-slate-400">
+                    Infrastructure &amp; Container Logs (Iter #{report.iteration})
+                  </h2>
+                  <span
+                    className={`px-2 py-0.5 rounded font-mono border ${
+                      report.infra_diagnostics.tflocal_applied
+                        ? "border-emerald-500/35 bg-emerald-950/40 text-emerald-200"
+                        : "border-slate-700 bg-slate-950 text-slate-400"
+                    }`}
+                  >
+                    Terraform:{" "}
+                    {report.infra_diagnostics.tflocal_applied
+                      ? `Applied (${report.infra_diagnostics.tflocal_resources_count} AWS resources)`
+                      : "Disabled"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  aria-expanded={showInfraLogs}
+                  onClick={() => setShowInfraLogs((v) => !v)}
+                  className="inline-flex items-center gap-1 text-xs text-sky-300 hover:text-sky-200"
+                >
+                  <span>{showInfraLogs ? "Hide Container Tails" : "Inspect Container Tails"}</span>
+                  {showInfraLogs ? (
+                    <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+
+              {showInfraLogs && (
+                <div className="border-t border-slate-800 grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-800 bg-slate-950">
+                  <div className="p-4">
+                    <h3 className="text-xs font-mono font-semibold text-slate-300 mb-2">
+                      legacy-app logs tail ({report.infra_diagnostics.legacy_logs_tail.length})
+                    </h3>
+                    <pre className="text-[11px] font-mono text-slate-300 leading-5 overflow-x-auto max-h-56">
+                      {report.infra_diagnostics.legacy_logs_tail.length > 0
+                        ? report.infra_diagnostics.legacy_logs_tail.join("\n")
+                        : "No log lines captured."}
+                    </pre>
+                  </div>
+                  <div className="p-4">
+                    <h3 className="text-xs font-mono font-semibold text-slate-300 mb-2">
+                      target-app logs tail ({report.infra_diagnostics.target_logs_tail.length})
+                    </h3>
+                    <pre className="text-[11px] font-mono text-slate-300 leading-5 overflow-x-auto max-h-56">
+                      {report.infra_diagnostics.target_logs_tail.length > 0
+                        ? report.infra_diagnostics.target_logs_tail.join("\n")
+                        : "No log lines captured."}
+                    </pre>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
           <section className="rounded-xl border border-slate-800 bg-slate-900/75 overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-3">
@@ -517,6 +583,68 @@ export default function RunBreakdownPage() {
               </div>
             )}
           </section>
+
+          {report && (
+            <section className="rounded-xl border border-slate-800 bg-slate-900/75 overflow-hidden">
+              <div className="px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <h2 className="font-semibold uppercase tracking-wider text-slate-400">
+                    Infrastructure &amp; Container Logs (Iter #{report.iteration})
+                  </h2>
+                  <span
+                    className={`px-2 py-0.5 rounded font-mono border ${
+                      report.infra_diagnostics.tflocal_applied
+                        ? "border-emerald-500/35 bg-emerald-950/40 text-emerald-200"
+                        : "border-slate-700 bg-slate-950 text-slate-400"
+                    }`}
+                  >
+                    Terraform:{" "}
+                    {report.infra_diagnostics.tflocal_applied
+                      ? `Applied (${report.infra_diagnostics.tflocal_resources_count} AWS resources)`
+                      : "Disabled"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  aria-expanded={showInfraLogs}
+                  onClick={() => setShowInfraLogs((v) => !v)}
+                  className="inline-flex items-center gap-1 text-xs text-sky-300 hover:text-sky-200"
+                >
+                  <span>{showInfraLogs ? "Hide Container Tails" : "Inspect Container Tails"}</span>
+                  {showInfraLogs ? (
+                    <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+
+              {showInfraLogs && (
+                <div className="border-t border-slate-800 grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-800 bg-slate-950">
+                  <div className="p-4">
+                    <h3 className="text-xs font-mono font-semibold text-slate-300 mb-2">
+                      legacy-app logs tail ({report.infra_diagnostics.legacy_logs_tail.length})
+                    </h3>
+                    <pre className="text-[11px] font-mono text-slate-300 leading-5 overflow-x-auto max-h-56">
+                      {report.infra_diagnostics.legacy_logs_tail.length > 0
+                        ? report.infra_diagnostics.legacy_logs_tail.join("\n")
+                        : "No log lines captured."}
+                    </pre>
+                  </div>
+                  <div className="p-4">
+                    <h3 className="text-xs font-mono font-semibold text-slate-300 mb-2">
+                      target-app logs tail ({report.infra_diagnostics.target_logs_tail.length})
+                    </h3>
+                    <pre className="text-[11px] font-mono text-slate-300 leading-5 overflow-x-auto max-h-56">
+                      {report.infra_diagnostics.target_logs_tail.length > 0
+                        ? report.infra_diagnostics.target_logs_tail.join("\n")
+                        : "No log lines captured."}
+                    </pre>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
 
           <section className="rounded-xl border border-slate-800 bg-slate-900/75 overflow-hidden">
             <div className="px-5 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">

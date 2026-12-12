@@ -122,6 +122,16 @@ export default function DashboardPage() {
 
   const activeRun = runs.find((r) => !TERMINAL_STATES.has(r.status)) ?? null;
 
+  useEffect(() => {
+    if (!activeRun) {
+      return;
+    }
+    const timer = setInterval(() => {
+      void loadRunsOnly(statusFilter, offset).catch(() => undefined);
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [activeRun, loadRunsOnly, offset, statusFilter]);
+
   const handleRevalidatePreflight = async () => {
     setPreflightLoading(true);
     setErrorBanner(null);
@@ -480,6 +490,14 @@ export default function DashboardPage() {
           </div>
 
           <div className="flex items-center gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => void loadRunsOnly(statusFilter, offset)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-950 text-slate-200 hover:bg-slate-800 transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Refresh</span>
+            </button>
             <label htmlFor="status-filter" className="text-slate-400 font-medium">
               Filter status:
             </label>
